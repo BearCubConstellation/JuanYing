@@ -6,11 +6,11 @@ JuanYing (卷影) captures a selected region or scrolls and stitches it into one
 
 **[Download the latest release](https://github.com/BearCubConstellation/JuanYing/releases/latest)** · [Build from source](#build-and-test)
 
+![Selecting a region in Windows Settings, capturing it as it scrolls, and viewing the stitched screenshot](scrolling-capture.gif)
+
 ## What's new in the source build
 
 Version 1.0.0 adds separate shortcuts for scrolling and single screenshots, automatic saving, and English menus. JuanYing now releases window controls after five idle seconds in the tray to reduce memory use. Both shortcuts stay active.
-
-![JuanYing home screen](preview-en.png)
 
 ## Quick start
 
@@ -24,7 +24,7 @@ During scrolling, JuanYing temporarily restricts mouse input. **Left-click**, **
 
 ## Preferences
 
-- **Home** — Choose PNG, JPEG, BMP, or TIFF. Set an existing folder for automatic saving or leave it blank for **Save As**. Duplicate names such as `sshot_261217_1723.png` get a numeric suffix.
+- **[Home](preview-en.png)** — Choose PNG, JPEG, BMP, or TIFF. Set an existing folder for automatic saving or leave it blank for **Save As**. Duplicate names such as `sshot_261217_1723.png` get a numeric suffix.
 - **[Shortcut](keys-en.png)** — Assign a function key or combine Ctrl or Alt with a letter or digit. **Screenshot** saves the selection immediately.
 - **[Settings](options-en.png)** — Start in the tray at sign-in, copy images to the clipboard, or show a notification after saving.
 - **Tray** — Click the icon to reopen the window. Right-click for capture options or **Exit**. Shift-click Close to change your remembered choice.
