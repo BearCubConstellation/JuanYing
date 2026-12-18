@@ -2,38 +2,39 @@
 
 **English** · [简体中文](README.zh-CN.md)
 
-JuanYing (卷影) is a lightweight, native Windows tool for scrolling screenshots. Select a region and JuanYing scrolls down, stitches the content together, and prompts you to save a single PNG.
+JuanYing (卷影) captures a selected region or scrolls and stitches it into one image. It runs on Windows 10 version 1703 or later (x64) without installation.
 
-**[Download JuanYing.exe](https://github.com/BearCubConstellation/JuanYing/releases/latest/download/JuanYing.exe)** · Windows 10 version 1703 or later (x64) · No installation required
+**[Download the latest release](https://github.com/BearCubConstellation/JuanYing/releases/latest)** · [Build from source](#build-and-test)
 
-![JuanYing main window with the Start scrolling capture button](preview.png)
+## What's new in the source build
 
-## Capture a scrolling screenshot
+Version 1.0.0 adds separate shortcuts for scrolling and single screenshots, automatic saving, and English menus. JuanYing now releases window controls after five idle seconds in the tray to reduce memory use. Both shortcuts stay active.
 
-The interface is currently in Simplified Chinese. The button labeled **开始长截图** starts a capture.
+![JuanYing home screen](preview-en.png)
 
-1. Scroll to where you want the screenshot to begin. Run JuanYing.exe and click **开始长截图**.
-2. Hover to preview a region. Scroll up to expand the selection or down to narrow it. Click inside the scrollable area to start, or drag a custom rectangle and release.
-3. Keep the pointer still and the window in front. When scrolling ends, choose where to save the PNG.
+## Quick start
 
-| Action | Shortcut | System tray |
-| --- | --- | --- |
-| Finish early and save | F8 or Enter | Left-click |
-| Cancel and discard | Esc | Right-click |
+The interface defaults to Simplified Chinese. To switch, choose **设置（Setting） → 语言（Language） → English**.
 
-Right-click also cancels region selection. If another app uses a shortcut, use the tray icon during capture.
+1. Open the page where you want to start and click **Start capture**.
+2. Hover over the content and use the wheel to adjust the suggested region. Click to accept or drag to select manually.
+3. Keep the window in front. JuanYing saves at the bottom, or saves the first frame if the page cannot scroll.
 
-## Tips and limits
+During scrolling, JuanYing temporarily restricts mouse input. **Left-click**, **F8**, or **Enter** saves early. **Esc** cancels. If mouse protection is unavailable, left-click the tray icon to save or right-click it to cancel.
 
-- Select only the scrolling content. Fixed sidebars, floating controls, and scrollbars can repeat in the output. For lists, include distinctive details such as icons and text.
-- JuanYing scrolls vertically. It starts with one wheel notch and adjusts toward 65% of the selection height per step, up to 30 notches. If alignment fails, it can scroll back and halve the step twice before offering to save the partial image.
-- Two consecutive scroll attempts without visible movement end the capture. Slow loading, animation, blank areas, and repeating patterns can cause gaps or an early stop.
-- The maximum detectable step is 75% of the selection height. Output is limited to 60,000 pixels in height or 64 million pixels total, whichever comes first.
+## Preferences
+
+- **Home** — Choose PNG, JPEG, BMP, or TIFF. Set an existing folder for automatic saving or leave it blank for **Save As**. Duplicate names such as `sshot_261217_1723.png` get a numeric suffix.
+- **[Shortcut](keys-en.png)** — Assign a function key or combine Ctrl or Alt with a letter or digit. **Screenshot** saves the selection immediately.
+- **[Settings](options-en.png)** — Start in the tray at sign-in, copy images to the clipboard, or show a notification after saving.
+- **Tray** — Click the icon to reopen the window. Right-click for capture options or **Exit**. Shift-click Close to change your remembered choice.
+
+## Capture limits
+
+Vertical scrolling only. Exclude fixed panels and animated content for cleaner results. Output is limited to 60,000 pixels in height or 64 million pixels total, whichever comes first.
 
 ## Build and test
 
-Install MSVC Build Tools with the Windows SDK. Run `build.cmd` from the project directory, then run `JuanYing.exe --test`. Exit code 0 means the region detection and stitching self-tests passed.
+Install MSVC Build Tools and the Windows SDK. Run `build.cmd`, then `JuanYing.exe --test`. Exit code 0 means the self-tests passed.
 
-## License
-
-[MIT](LICENSE)
+[About JuanYing](about-en.png) · [MIT License](LICENSE)
