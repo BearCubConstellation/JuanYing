@@ -6,7 +6,7 @@
 
 **[下载最新发行版](https://github.com/BearCubConstellation/JuanYing/releases/latest)** · [从源码构建](#构建与测试)
 
-![在 Windows 设置中框选区域、自动滚动截图并查看拼接后的长图](scrolling-capture.gif)
+![在 Windows 设置中框选区域、自动滚动截图并查看拼接后的长图](image/scrolling-capture.gif)
 
 ## 源码版更新
 
@@ -22,9 +22,9 @@ v1.0.0 支持分别设置长截图和普通截屏快捷键，新增自动保存�
 
 ## 常用设置
 
-- **[主界面](preview.png)**　支持 PNG、JPEG、BMP 和 TIFF。选择已有目录即可自动保存，留空则每次另存为。文件名如 `sshot_261217_1723.png`，重名时自动追加序号。
-- **[快捷键](keys-zh.png)**　可使用功能键，或用 Ctrl、Alt 搭配字母或数字。普通截屏选定区域后直接保存。
-- **[设置（Setting）](options-zh.png)**　可切换中英文、开启登录后在托盘运行、自动复制到剪贴板和保存通知。
+- **[主界面](image/preview.png)**　支持 PNG、JPEG、BMP 和 TIFF。选择已有目录即可自动保存，留空则每次另存为。文件名如 `sshot_261217_1723.png`，重名时自动追加序号。
+- **[快捷键](image/keys-zh.png)**　可使用功能键，或用 Ctrl、Alt 搭配字母或数字。普通截屏选定区域后直接保存。
+- **[设置（Setting）](image/options-zh.png)**　可切换中英文、开启登录后在托盘运行、自动复制到剪贴板和保存通知。
 - **托盘**　单击图标打开主窗口，右键可截图或退出。按住 Shift 点击关闭按钮，可重新选择最小化到托盘或退出。
 
 ## 截图限制
@@ -35,4 +35,4 @@ v1.0.0 支持分别设置长截图和普通截屏快捷键，新增自动保存�
 
 安装 MSVC Build Tools 和 Windows SDK。运行 `build.cmd`，再运行 `JuanYing.exe --test`。退出码为 0 表示自测通过。
 
-[关于卷影](about-zh.png) · [MIT 许可证](LICENSE)
+[关于卷影](image/about-zh.png) · [MIT 许可证](LICENSE)

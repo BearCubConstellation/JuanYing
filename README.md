@@ -6,7 +6,7 @@ JuanYing (卷影) captures a selected region or scrolls and stitches it into one
 
 **[Download the latest release](https://github.com/BearCubConstellation/JuanYing/releases/latest)** · [Build from source](#build-and-test)
 
-![Selecting a region in Windows Settings, capturing it as it scrolls, and viewing the stitched screenshot](scrolling-capture.gif)
+![Selecting a region in Windows Settings, capturing it as it scrolls, and viewing the stitched screenshot](image/scrolling-capture.gif)
 
 ## What's new in the source build
 
@@ -24,9 +24,9 @@ During scrolling, JuanYing temporarily restricts mouse input. **Left-click**, **
 
 ## Preferences
 
-- **[Home](preview-en.png)** — Choose PNG, JPEG, BMP, or TIFF. Set an existing folder for automatic saving or leave it blank for **Save As**. Duplicate names such as `sshot_261217_1723.png` get a numeric suffix.
-- **[Shortcut](keys-en.png)** — Assign a function key or combine Ctrl or Alt with a letter or digit. **Screenshot** saves the selection immediately.
-- **[Settings](options-en.png)** — Start in the tray at sign-in, copy images to the clipboard, or show a notification after saving.
+- **[Home](image/preview-en.png)** — Choose PNG, JPEG, BMP, or TIFF. Set an existing folder for automatic saving or leave it blank for **Save As**. Duplicate names such as `sshot_261217_1723.png` get a numeric suffix.
+- **[Shortcut](image/keys-en.png)** — Assign a function key or combine Ctrl or Alt with a letter or digit. **Screenshot** saves the selection immediately.
+- **[Settings](image/options-en.png)** — Start in the tray at sign-in, copy images to the clipboard, or show a notification after saving.
 - **Tray** — Click the icon to reopen the window. Right-click for capture options or **Exit**. Shift-click Close to change your remembered choice.
 
 ## Capture limits
@@ -37,4 +37,4 @@ Vertical scrolling only. Exclude fixed panels and animated content for cleaner r
 
 Install MSVC Build Tools and the Windows SDK. Run `build.cmd`, then `JuanYing.exe --test`. Exit code 0 means the self-tests passed.
 
-[About JuanYing](about-en.png) · [MIT License](LICENSE)
+[About JuanYing](image/about-en.png) · [MIT License](LICENSE)
