@@ -1,38 +1,25 @@
-# 卷影 JuanYing
+# JuanYing
 
 [English](README.md) · **简体中文**
 
-卷影支持普通截屏和自动滚动长截图，适用于 Windows 10 1703 及以上 x64 系统，免安装。
+一款轻量的 Windows 截图工具，专注于区域截图和自动滚动长截图。界面只保留截图、保存所需的选项，没有冗余功能。
 
-**[下载最新发行版](https://github.com/BearCubConstellation/JuanYing/releases/latest)** · [从源码构建](#构建与测试)
+**[下载 JuanYing](https://github.com/BearCubConstellation/JuanYing/releases/latest)** · Windows 10（1703 及以上）或 Windows 11，x64 · 免安装
 
-![在 Windows 设置中框选区域、自动滚动截图并查看拼接后的长图](image/scrolling-capture.gif)
+![滚动长截图演示](image/scrolling-capture.gif)
 
-## 源码版更新
+## 截图
 
-v1.0.0 支持分别设置长截图和普通截屏快捷键，新增自动保存和英文界面。回到托盘空闲 5 秒后，卷影会释放窗口控件，降低内存占用。两组快捷键仍可使用。
+点击「开始长截图」，单击确认推荐选区，或拖动手动框选。滚动时，单击左键可提前保存，按 **Esc** 取消。
 
-## 快速上手
+- [主界面](image/preview.png) — 支持 PNG、JPEG、BMP 和 TIFF。设置目录即可自动保存，留空则弹出「另存为」。
+- [快捷键](image/keys-zh.png) — 分别设置普通截图和长截图的全局快捷键。
+- [设置](image/options-zh.png) — 切换语言，设置开机托盘启动、自动复制和保存通知。
 
-1. 将页面滚动到截图起点，点击「开始长截图」。
-2. 悬停预览选区，用滚轮调整范围。单击确认，也可直接拖动框选。
-3. 保持目标窗口在前台。卷影滚到底后自动保存，页面无法滚动时保存首屏。
+仅支持垂直滚动。页面无法滚动时，直接保存首屏。
 
-滚动期间会暂时限制鼠标操作。**单击左键、按 F8 或回车**可提前保存，按 **Esc** 取消。若鼠标保护不可用，可左键单击托盘图标保存，右键单击取消。
+## 构建
 
-## 常用设置
+安装 MSVC Build Tools 和 Windows SDK，运行 `build.cmd`，再运行 `JuanYing.exe --test`。
 
-- **[主界面](image/preview.png)**　支持 PNG、JPEG、BMP 和 TIFF。选择已有目录即可自动保存，留空则每次另存为。文件名如 `sshot_261217_1723.png`，重名时自动追加序号。
-- **[快捷键](image/keys-zh.png)**　可使用功能键，或用 Ctrl、Alt 搭配字母或数字。普通截屏选定区域后直接保存。
-- **[设置（Setting）](image/options-zh.png)**　可切换中英文、开启登录后在托盘运行、自动复制到剪贴板和保存通知。
-- **托盘**　单击图标打开主窗口，右键可截图或退出。按住 Shift 点击关闭按钮，可重新选择最小化到托盘或退出。
-
-## 截图限制
-
-仅支持垂直滚动。建议避开固定侧栏和动态内容。长图高度上限为 60,000 像素，总像素上限为 6,400 万，以先达到的为准。
-
-## 构建与测试
-
-安装 MSVC Build Tools 和 Windows SDK。运行 `build.cmd`，再运行 `JuanYing.exe --test`。退出码为 0 表示自测通过。
-
-[关于卷影](image/about-zh.png) · [MIT 许可证](LICENSE)
+[关于](image/about-zh.png) · [MIT 许可证](LICENSE)
