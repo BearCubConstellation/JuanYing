@@ -498,7 +498,7 @@ void translateHome(){
     }
     SelectObject(dc,oldFont);
     ReleaseDC(home,dc);
-    SetDlgItemText(home,208,L"Version v1.1.0");
+    SetDlgItemText(home,208,L"Version v1.1.1");
     SetDlgItemText(home,209,tr(L"卷影 · Windows 原生滚动长截图工具",L"JuanYing · Native scrolling screenshots for Windows"));
     SetDlgItemText(home,206,tr(L"截图完成后显示通知",L"Notify after saving"));
     SendMessage(folderEdit,EM_SETCUEBANNER,TRUE,(LPARAM)tr(L"留空则每次另存为",L"Blank for Save As"));
