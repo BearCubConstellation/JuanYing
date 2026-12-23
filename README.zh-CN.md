@@ -12,7 +12,9 @@
   <a href="image/settings-zh.png"><img src="image/settings-zh.png" alt="卷影设置页面，显示语言和外观选项" width="32%"></a>
 </p>
 
-![滚动长截图演示](image/scrolling-capture.gif)
+<p align="center">
+  <a href="image/scrolling-capture.gif"><img src="image/scrolling-capture.gif" alt="滚动长截图演示" width="50%"></a>
+</p>
 
 ## 截图
 

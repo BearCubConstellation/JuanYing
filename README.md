@@ -12,7 +12,9 @@ A lean Windows tool for region, scrolling, and window screenshots. The interface
   <a href="image/settings-en.png"><img src="image/settings-en.png" alt="JuanYing Settings tab showing language and appearance options" width="32%"></a>
 </p>
 
-![Scrolling capture demo](image/scrolling-capture.gif)
+<p align="center">
+  <a href="image/scrolling-capture.gif"><img src="image/scrolling-capture.gif" alt="Scrolling capture demo" width="50%"></a>
+</p>
 
 ## Capture
 
