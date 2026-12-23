@@ -6,6 +6,12 @@
 
 **[下载 JuanYing](https://github.com/BearCubConstellation/JuanYing/releases/latest)** · Windows 10（1703 及以上）或 Windows 11，x64 · 免安装
 
+<p>
+  <a href="image/home-zh.png"><img src="image/home-zh.png" alt="卷影主界面，显示自动保存设置和保存路径预览" width="32%"></a>
+  <a href="image/shortcuts-zh.png"><img src="image/shortcuts-zh.png" alt="卷影快捷键页面，显示长截图、普通截屏和窗口截图的快捷键设置" width="32%"></a>
+  <a href="image/settings-zh.png"><img src="image/settings-zh.png" alt="卷影设置页面，显示语言和外观选项" width="32%"></a>
+</p>
+
 ![滚动长截图演示](image/scrolling-capture.gif)
 
 ## 截图
@@ -18,20 +24,6 @@
 - **设置** — 切换语言和外观，设置开机托盘启动、自动复制和保存通知。外观默认为「跟随系统」，也可手动选择「亮色」或「暗色」。
 
 仅支持垂直滚动。页面无法滚动时，直接保存首屏。
-
-## 界面截图
-
-### 主界面
-
-![卷影主界面，显示自动保存设置和保存路径预览](image/home-zh.png)
-
-### 快捷键
-
-![卷影快捷键页面，显示长截图、普通截屏和窗口截图的快捷键设置](image/shortcuts-zh.png)
-
-### 设置
-
-![卷影设置页面，显示语言和外观选项](image/settings-zh.png)
 
 ## 构建
 

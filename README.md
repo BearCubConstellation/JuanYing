@@ -6,6 +6,12 @@ A lean Windows tool for region, scrolling, and window screenshots. The interface
 
 **[Download JuanYing](https://github.com/BearCubConstellation/JuanYing/releases/latest)** · Windows 10 (1703+) or Windows 11, x64 · No installation
 
+<p>
+  <a href="image/home-en.png"><img src="image/home-en.png" alt="JuanYing Home tab showing autosave and the destination preview" width="32%"></a>
+  <a href="image/shortcuts-en.png"><img src="image/shortcuts-en.png" alt="JuanYing Shortcut tab showing shortcuts for scrolling, region, and window capture" width="32%"></a>
+  <a href="image/settings-en.png"><img src="image/settings-en.png" alt="JuanYing Settings tab showing language and appearance options" width="32%"></a>
+</p>
+
 ![Scrolling capture demo](image/scrolling-capture.gif)
 
 ## Capture
@@ -18,20 +24,6 @@ Choose **Scrolling** or **Screenshot**, then click the suggested region or drag 
 - **Settings** — Configure language, appearance, tray startup, clipboard copying, and save notifications. Appearance defaults to **Follow system** and also offers **Light** and **Dark**. To switch to English, choose **设置（Setting） → 语言（Language） → English**.
 
 Scrolling is vertical only. A page that cannot scroll is saved as a single screenshot.
-
-## Screenshots
-
-### Home
-
-![JuanYing Home tab showing autosave and the destination preview](image/home-en.png)
-
-### Shortcut
-
-![JuanYing Shortcut tab showing shortcuts for scrolling, region, and window capture](image/shortcuts-en.png)
-
-### Settings
-
-![JuanYing Settings tab showing language and appearance options](image/settings-en.png)
 
 ## Build
 
