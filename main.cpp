@@ -1,7 +1,9 @@
 #define NOMINMAX
 #include <windows.h>
+#include <mmsystem.h>
 #include <psapi.h>
 #pragma comment(lib,"imm32.lib")
+#pragma comment(lib,"winmm.lib")
 #include <dwmapi.h>
 #include <magnification.h>
 #pragma comment(lib,"Magnification.lib")
@@ -247,6 +249,20 @@ void returnToTray(){
 }
 
 HWND folderEdit,formatBox,shortcutStatus;
+constexpr int dateFolderCheck=34, dateFolderBox=35, savePreviewEdit=44;
+constexpr int appearanceLabel=204, appearanceBox=205;
+constexpr UINT datePreviewTimer=9;
+enum class Appearance { system,light,dark };
+Appearance appearance;
+bool darkAppearance;
+void refreshAppearance();
+enum class DateGrouping { month,week,day,monthWeek,monthDay,monthWeekDay };
+constexpr LPCWSTR dateGroupingLabels[][2]={
+    {L"按月",L"Month"}, {L"按周",L"Week"}, {L"按日",L"Day"},
+    {L"按月/周",L"Month/Week"}, {L"按月/日",L"Month/Day"}, {L"按月/周/日",L"Month/Week/Day"}
+};
+bool dateFoldersEnabled;
+DateGrouping dateGrouping=DateGrouping::day;
 bool singleShot;
 constexpr wchar_t prefs[]=L"Software\\JuanYing";
 struct Format { LPCWSTR title,ext,filter; DWORD codec; };
@@ -267,6 +283,11 @@ void remember(LPCWSTR name,DWORD value){
     RegSetKeyValue(HKEY_CURRENT_USER,prefs,name,REG_DWORD,&value,sizeof(value));
 }
 
+const Format& selectedFormat(){
+    DWORD index=formatBox?DWORD(SendMessage(formatBox,CB_GETCURSEL,0,0)):setting(L"Format");
+    return formats[index<_countof(formats)?index:0];
+}
+
 void readFolder(wchar_t (&path)[MAX_PATH]){
     if(folderEdit) GetWindowText(folderEdit,path,MAX_PATH);
     else {
@@ -278,10 +299,63 @@ void readFolder(wchar_t (&path)[MAX_PATH]){
     while(n && iswspace(path[n-1])) path[--n]=0;
 }
 
+wstring dateSubfolder(const SYSTEMTIME& t,DateGrouping grouping){
+    wchar_t month[8],day[8],fullDate[12];
+    swprintf_s(month,L"%02u-%02u",t.wYear%100u,unsigned(t.wMonth));
+    swprintf_s(day,L"%02u-%02u",unsigned(t.wMonth),unsigned(t.wDay));
+    swprintf_s(fullDate,L"%02u-%s",t.wYear%100u,day);
+    int weekday=(t.wDayOfWeek+6)%7;
+    int firstWeekday=(weekday+7-(t.wDay-1)%7)%7;
+    wstring week=std::to_wstring((firstWeekday+t.wDay-1)/7+1);
+    switch(grouping){
+    case DateGrouping::month: return month;
+    case DateGrouping::week: return wstring(month)+L"-"+week;
+    case DateGrouping::day: return fullDate;
+    case DateGrouping::monthWeek: return wstring(month)+L"\\"+week;
+    case DateGrouping::monthDay: return wstring(month)+L"\\"+day;
+    case DateGrouping::monthWeekDay: return wstring(month)+L"\\"+week+L"\\"+day;
+    }
+    return {};
+}
+
+wstring autoSaveFolder(LPCWSTR base,const SYSTEMTIME& date,bool create=false){
+    wstring folder=base;
+    if(folder.empty() || !dateFoldersEnabled) return folder;
+    if(folder.back()!=L'\\' && folder.back()!=L'/') folder+=L'\\';
+    size_t start=folder.size();
+    folder+=dateSubfolder(date,dateGrouping);
+    if(!create) return folder;
+    if(folder.size()>=MAX_PATH) return {};
+    for(size_t end=folder.find(L'\\',start);;end=folder.find(L'\\',end+1)){
+        wstring part=folder.substr(0,end);
+        if(!CreateDirectory(part.c_str(),nullptr)){
+            DWORD attributes=GetFileAttributes(part.c_str());
+            if(attributes==INVALID_FILE_ATTRIBUTES || !(attributes&FILE_ATTRIBUTE_DIRECTORY)) return {};
+        }
+        if(end==wstring::npos) return folder;
+    }
+}
+
+void showSavePreview(){
+    SYSTEMTIME date;
+    GetLocalTime(&date);
+    wchar_t base[MAX_PATH];
+    readFolder(base);
+    wstring path=autoSaveFolder(base,date);
+    if(path.empty()) path=tr(L"另存为 · ",L"Save As · ");
+    else if(path.back()!=L'\\' && path.back()!=L'/') path+=L'\\';
+    path+=L"sshot_yymmdd_hhmm.";
+    path+=selectedFormat().ext;
+    wchar_t current[MAX_PATH+64]{};
+    GetDlgItemText(home,savePreviewEdit,current,_countof(current));
+    if(path!=current) SetDlgItemText(home,savePreviewEdit,path.c_str());
+}
+
 void folderChanged(){
     wchar_t path[MAX_PATH];
     readFolder(path);
     RegSetKeyValue(HKEY_CURRENT_USER,prefs,L"Folder",REG_SZ,path,DWORD((wcslen(path)+1)*sizeof(wchar_t)));
+    showSavePreview();
 }
 
 void chooseFolder(){
@@ -302,38 +376,53 @@ void chooseFolder(){
     picker->Release();
 }
 
-void showFilename(){
-    int index=int(SendMessage(formatBox,CB_GETCURSEL,0,0));
-    if(index>=0 && index<int(_countof(formats)))
-        SetDlgItemText(home,33,(wstring(L"sshot_yymmdd_hhmm.")+formats[index].ext).c_str());
+constexpr wchar_t keyChars[]=L"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+struct Shortcut {
+    int command, label;
+    LPCWSTR key, modifiers, conflictZh, conflictEn;
+};
+constexpr Shortcut shortcuts[]={
+    {10,38,L"Key",L"Modifiers",L"长截图快捷键被占用",L"Scrolling shortcut in use"},
+    {17,39,L"SingleKey",L"SingleModifiers",L"普通截图快捷键被占用",L"Screenshot shortcut in use"},
+    {18,36,L"WindowKey",L"WindowModifiers",L"窗口截图快捷键被占用",L"Window capture shortcut in use"}
+};
+constexpr int firstShortcut=4, shortcutCount=_countof(shortcuts);
+constexpr int firstShortcutControl=100, controlsPerShortcut=4;
+constexpr int endShortcutControls=firstShortcutControl+controlsPerShortcut*shortcutCount;
+
+constexpr int shortcutControl(int row){
+    return firstShortcutControl+controlsPerShortcut*row;
 }
 
-constexpr wchar_t keyChars[]=L"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
 int shortcutKey(int index){
     if(index>=1 && index<=12) return VK_F1+index-1;
     if(index>=13 && index<12+int(_countof(keyChars))) return keyChars[index-13];
     return 0;
 }
 
+void unbindShortcuts(){
+    for(int row=0;row<shortcutCount;++row) UnregisterHotKey(home,firstShortcut+row);
+}
+
 void bindShortcuts(bool persist=false){
-    UnregisterHotKey(home,4);
-    UnregisterHotKey(home,5);
+    unbindShortcuts();
     LPCWSTR message=L"";
-    for(int row:{0,1}){
-        int id=20+row*4;
+    for(int row=0;row<shortcutCount;++row){
+        const auto& shortcut=shortcuts[row];
+        int id=shortcutControl(row);
         HWND box=GetDlgItem(home,id);
-        int index=box?int(SendMessage(box,CB_GETCURSEL,0,0)):int(setting(row?L"SingleKey":L"Key"));
+        int index=box?int(SendMessage(box,CB_GETCURSEL,0,0)):int(setting(shortcut.key));
         int key=shortcutKey(index);
         DWORD mods=box?((IsDlgButtonChecked(home,id+1)?MOD_CONTROL:0)|
             (IsDlgButtonChecked(home,id+2)?MOD_ALT:0)|(IsDlgButtonChecked(home,id+3)?MOD_SHIFT:0)):
-            setting(row?L"SingleModifiers":L"Modifiers")&(MOD_CONTROL|MOD_ALT|MOD_SHIFT);
+            setting(shortcut.modifiers)&(MOD_CONTROL|MOD_ALT|MOD_SHIFT);
         if(key>0 && key<VK_F1 && !(mods&(MOD_CONTROL|MOD_ALT)))
             message=tr(L"字母或数字请搭配 Ctrl 或 Alt",L"Add Ctrl or Alt to this key");
-        else if(key>0 && !RegisterHotKey(home,4+row,mods|MOD_NOREPEAT,key))
-            message=row?tr(L"普通截屏快捷键被占用",L"Screenshot shortcut in use"):tr(L"长截图快捷键被占用",L"Scrolling shortcut in use");
+        else if(key>0 && !RegisterHotKey(home,firstShortcut+row,mods|MOD_NOREPEAT,key))
+            message=tr(shortcut.conflictZh,shortcut.conflictEn);
         else if(persist){
-            remember(row?L"SingleKey":L"Key",index);
-            remember(row?L"SingleModifiers":L"Modifiers",mods);
+            remember(shortcut.key,index);
+            remember(shortcut.modifiers,mods);
         }
     }
     if(shortcutStatus) SetWindowText(shortcutStatus,message);
@@ -364,28 +453,36 @@ bool setStartup(bool enabled){
 
 void translateHome(){
     SetWindowText(home,appName());
-    SetDlgItemText(home,30,tr(L"保存设置",L"Save settings"));
     SetDlgItemText(home,31,tr(L"自动保存",L"Save to"));
     SetDlgItemText(home,32,tr(L"图片格式",L"Format"));
-    showFilename();
-    SetDlgItemText(home,34,tr(L"全局快捷键",L"Global shortcuts"));
-    SetDlgItemText(home,35,tr(L"鼠标左键提前停止滚动并保存，Esc 取消",L"Click to stop and save, Esc to cancel"));
+    SetDlgItemText(home,dateFolderCheck,tr(L"按日期创建子文件夹",L"Create date subfolders"));
+    SendDlgItemMessage(home,dateFolderBox,CB_RESETCONTENT,0,0);
+    for(const auto& label:dateGroupingLabels)
+        SendDlgItemMessage(home,dateFolderBox,CB_ADDSTRING,0,(LPARAM)label[english]);
+    SendDlgItemMessage(home,dateFolderBox,CB_SETCURSEL,int(dateGrouping),0);
+    showSavePreview();
     SetDlgItemText(home,40,tr(L"最小化",L"Minimize"));
     SetDlgItemText(home,41,tr(L"最大化",L"Maximize"));
     SetDlgItemText(home,42,tr(L"关闭",L"Close"));
     InvalidateRect(home,nullptr,FALSE);
     SetDlgItemText(home,11,tr(L"浏览…",L"Browse"));
     SetDlgItemText(home,12,tr(L"清空",L"Clear"));
-    SetDlgItemText(home,10,tr(L"开始长截图(&S)",L"&Start capture"));
+    SetDlgItemText(home,10,tr(L"长截图",L"Scrolling"));
+    SetDlgItemText(home,17,tr(L"截图",L"Screenshot"));
     SetDlgItemText(home,50,tr(L"主界面",L"Home"));
     SetDlgItemText(home,51,tr(L"快捷键",L"Shortcut"));
     SetDlgItemText(home,52,tr(L"设置（Setting）",L"Settings"));
     SetDlgItemText(home,38,tr(L"长截图",L"Scrolling"));
     SetDlgItemText(home,39,tr(L"普通截屏",L"Screenshot"));
+    SetDlgItemText(home,36,tr(L"窗口截图",L"Window capture"));
     SetDlgItemText(home,200,tr(L"语言（Language）",L"Language"));
+    SetDlgItemText(home,appearanceLabel,tr(L"外观",L"Appearance"));
+    SendDlgItemMessage(home,appearanceBox,CB_RESETCONTENT,0,0);
+    for(LPCWSTR name:{tr(L"跟随系统",L"Follow system"),tr(L"亮色",L"Light"),tr(L"暗色",L"Dark")})
+        SendDlgItemMessage(home,appearanceBox,CB_ADDSTRING,0,(LPARAM)name);
+    SendDlgItemMessage(home,appearanceBox,CB_SETCURSEL,int(appearance),0);
     SetDlgItemText(home,202,tr(L"开机启动并在托盘运行",L"Start in tray at sign-in"));
     SetDlgItemText(home,203,tr(L"自动复制到剪贴板",L"Copy to clipboard"));
-    SetDlgItemText(home,204,tr(L"常规设置",L"Preferences"));
     SetDlgItemText(home,53,tr(L"关于",L"About"));
     HDC dc=GetDC(home);
     auto oldFont=SelectObject(dc,labelFont);
@@ -401,13 +498,12 @@ void translateHome(){
     }
     SelectObject(dc,oldFont);
     ReleaseDC(home,dc);
-    SetDlgItemText(home,207,tr(L"关于卷影",L"About JuanYing"));
     SetDlgItemText(home,208,L"Version v1.0.0");
     SetDlgItemText(home,209,tr(L"卷影 · Windows 原生滚动长截图工具",L"JuanYing · Native scrolling screenshots for Windows"));
     SetDlgItemText(home,206,tr(L"截图完成后显示通知",L"Notify after saving"));
     SendMessage(folderEdit,EM_SETCUEBANNER,TRUE,(LPARAM)tr(L"留空则每次另存为",L"Blank for Save As"));
-    for(int id:{20,24}){
-        HWND keyBox=GetDlgItem(home,id);
+    for(int row=0;row<shortcutCount;++row){
+        HWND keyBox=GetDlgItem(home,shortcutControl(row));
         LRESULT selected=SendMessage(keyBox,CB_GETCURSEL,0,0);
         SendMessage(keyBox,CB_DELETESTRING,0,0);
         SendMessage(keyBox,CB_INSERTSTRING,0,(LPARAM)tr(L"关闭",L"Off"));
@@ -419,10 +515,13 @@ void translateHome(){
 
 void selectPage(int next){
     activePage=next;
-    for(int id:{30,31,32,33,11,12,13,14}) ShowWindow(GetDlgItem(home,id),activePage==0?SW_SHOWNA:SW_HIDE);
-    for(int id:{34,37,38,39,20,21,22,23,24,25,26,27}) ShowWindow(GetDlgItem(home,id),activePage==1?SW_SHOWNA:SW_HIDE);
-    for(int id:{200,201,202,203,204,206}) ShowWindow(GetDlgItem(home,id),activePage==2?SW_SHOWNA:SW_HIDE);
-    for(int id=207;id<=211;id++) ShowWindow(GetDlgItem(home,id),activePage==3?SW_SHOWNA:SW_HIDE);
+    for(int id:{31,32,11,12,13,14,dateFolderCheck,dateFolderBox,savePreviewEdit})
+        ShowWindow(GetDlgItem(home,id),activePage==0?SW_SHOWNA:SW_HIDE);
+    for(int id:{36,37,38,39}) ShowWindow(GetDlgItem(home,id),activePage==1?SW_SHOWNA:SW_HIDE);
+    for(int id=firstShortcutControl;id<endShortcutControls;++id)
+        ShowWindow(GetDlgItem(home,id),activePage==1?SW_SHOWNA:SW_HIDE);
+    for(int id:{200,201,202,203,appearanceLabel,appearanceBox,206}) ShowWindow(GetDlgItem(home,id),activePage==2?SW_SHOWNA:SW_HIDE);
+    for(int id=208;id<=211;id++) ShowWindow(GetDlgItem(home,id),activePage==3?SW_SHOWNA:SW_HIDE);
     RedrawWindow(home,nullptr,nullptr,RDW_INVALIDATE|RDW_ALLCHILDREN);
 }
 
@@ -443,6 +542,14 @@ void changeSettings(int id){
         autoCopy=IsDlgButtonChecked(home,203)==BST_CHECKED;
         remember(L"DisableCopy",!autoCopy);
         break;
+    case appearanceBox:{
+        LRESULT choice=SendDlgItemMessage(home,appearanceBox,CB_GETCURSEL,0,0);
+        if(choice==CB_ERR) break;
+        appearance=Appearance(choice);
+        remember(L"Appearance",DWORD(choice));
+        refreshAppearance();
+        break;
+    }
     case 206:
         notifySaved=IsDlgButtonChecked(home,206)==BST_CHECKED;
         remember(L"DisableNotifications",!notifySaved);
@@ -451,10 +558,12 @@ void changeSettings(int id){
 }
 
 bool autoSave(Gdiplus::Bitmap& image,const CLSID& codec,LPCWSTR folder,LPCWSTR base,LPCWSTR ext){
+    wchar_t last=folder[wcslen(folder)-1];
+    LPCWSTR separator=last==L'\\' || last==L'/'?L"":L"\\";
     for(int n=0;n<1000;n++){
         wchar_t path[MAX_PATH],suffix[12]{};
         if(n) swprintf_s(suffix,L"_%03d",n);
-        if(_snwprintf_s(path,MAX_PATH,_TRUNCATE,L"%s\\%s%s.%s",folder,base,suffix,ext)<0) return false;
+        if(_snwprintf_s(path,MAX_PATH,_TRUNCATE,L"%s%s%s%s.%s",folder,separator,base,suffix,ext)<0) return false;
         HANDLE file=CreateFile(path,GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);
         if(file==INVALID_HANDLE_VALUE){
             if(GetLastError()==ERROR_FILE_EXISTS) continue;
@@ -501,14 +610,13 @@ void saved(){
     if(!notifySaved || (!trayReady && !updateTray())) return;
     NOTIFYICONDATA notice=tray;
     notice.uFlags=NIF_INFO;
-    notice.dwInfoFlags=NIIF_INFO|NIIF_RESPECT_QUIET_TIME;
+    notice.dwInfoFlags=NIIF_INFO|NIIF_RESPECT_QUIET_TIME|NIIF_NOSOUND;
     wcscpy_s(notice.szInfoTitle,tr(L"卷影 · 截图完成",L"JuanYing - Capture complete"));
     wcscpy_s(notice.szInfo,message);
     Shell_NotifyIcon(NIM_MODIFY,&notice);
 }
 void saveImage(){
-    DWORD index=formatBox?DWORD(SendMessage(formatBox,CB_GETCURSEL,0,0)):setting(L"Format");
-    const auto& fmt=formats[index<_countof(formats)?index:0];
+    const auto& fmt=selectedFormat();
     CLSID codec={fmt.codec,0x1a04,0x11d3,{0x9a,0x73,0,0,0xf8,0x1e,0xf3,0x2e}};
     Gdiplus::Bitmap image(w,int(result.size()/w),w*4,PixelFormat32bppRGB,(BYTE*)result.data());
     SYSTEMTIME t;
@@ -517,7 +625,8 @@ void saveImage(){
     readFolder(folder);
     swprintf_s(base,L"sshot_%02u%02u%02u_%02u%02u",t.wYear%100u,unsigned(t.wMonth),unsigned(t.wDay),unsigned(t.wHour),unsigned(t.wMinute));
     if(*folder){
-        if(autoSave(image,codec,folder,base,fmt.ext)){
+        wstring destination=autoSaveFolder(folder,t,true);
+        if(!destination.empty() && autoSave(image,codec,destination.c_str(),base,fmt.ext)){
             saved();
             return;
         }
@@ -599,6 +708,20 @@ void guardMouse(){
         if(!hideCursor) MagUninitialize();
     }
 }
+
+void playCaptureSound(){
+    HMODULE module=GetModuleHandle(nullptr);
+    HRSRC resource=FindResource(module,MAKEINTRESOURCE(102),L"WAVE");
+    if(!resource) return;
+    const void* sound=LockResource(LoadResource(module,resource));
+    if(!sound) return;
+    PlaySound(static_cast<LPCWSTR>(sound),nullptr,SND_MEMORY|SND_ASYNC|SND_NODEFAULT);
+}
+
+void CALLBACK playCaptureSoundWork(PTP_CALLBACK_INSTANCE,void*){
+    playCaptureSound();
+}
+
 void finish(bool save,const wchar_t* warning=nullptr){
     recording=false;
     releaseMouse();
@@ -608,9 +731,9 @@ void finish(bool save,const wchar_t* warning=nullptr){
     settling=false;
     for(int i=1;i<=3;i++) UnregisterHotKey(home,i);
     if(buffer){
-        SelectObject(buffer,original);
-        DeleteObject(bitmap);
+        if(original && original!=HGDI_ERROR) SelectObject(buffer,original);
         DeleteDC(buffer);
+        if(bitmap) DeleteObject(bitmap);
         buffer=nullptr;
     }
     SetWindowText(home,appName());
@@ -618,17 +741,118 @@ void finish(bool save,const wchar_t* warning=nullptr){
     finishSidebars(save);
     Frame().swap(previous);
     Frame().swap(candidate);
-    if(save && !result.empty()) saveImage();
+    if(save && !result.empty()){
+        if(!TrySubmitThreadpoolCallback(playCaptureSoundWork,nullptr,nullptr)) playCaptureSound();
+        saveImage();
+    }
     Frame().swap(result);
     returnToTray();
 }
 
 bool readScreen(){
     HDC screen=GetDC(nullptr);
+    if(!screen) return false;
     BOOL ok=BitBlt(buffer,0,0,w,h,screen,area.left,area.top,SRCCOPY|CAPTUREBLT);
     GdiFlush();
     ReleaseDC(nullptr,screen);
     return ok!=FALSE;
+}
+
+bool createCaptureBuffer(){
+    BITMAPINFO info{};
+    info.bmiHeader={sizeof(BITMAPINFOHEADER),w,-h,1,32,BI_RGB};
+    buffer=CreateCompatibleDC(nullptr);
+    if(!buffer) return false;
+    bitmap=CreateDIBSection(buffer,&info,DIB_RGB_COLORS,(void**)&pixels,nullptr,0);
+    original=bitmap?SelectObject(buffer,bitmap):nullptr;
+    return original && original!=HGDI_ERROR;
+}
+
+RECT virtualScreen(){
+    int x=GetSystemMetrics(SM_XVIRTUALSCREEN),y=GetSystemMetrics(SM_YVIRTUALSCREEN);
+    return {x,y,x+GetSystemMetrics(SM_CXVIRTUALSCREEN),y+GetSystemMetrics(SM_CYVIRTUALSCREEN)};
+}
+
+bool windowBounds(HWND window,RECT& bounds){
+    return SUCCEEDED(DwmGetWindowAttribute(window,DWMWA_EXTENDED_FRAME_BOUNDS,&bounds,sizeof(bounds))) ||
+        GetWindowRect(window,&bounds);
+}
+
+HWND windowOutline;
+constexpr wchar_t outlineClass[]=L"JuanWindowOutline";
+constexpr UINT outlineDurationMs=450;
+
+LRESULT CALLBACK outlineProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
+    switch(msg){
+    case WM_NCHITTEST: return HTTRANSPARENT;
+    case WM_PAINT:{
+        PAINTSTRUCT ps;
+        HDC dc=BeginPaint(hwnd,&ps);
+        SetDCBrushColor(dc,RGB(0,182,121));
+        FillRect(dc,&ps.rcPaint,(HBRUSH)GetStockObject(DC_BRUSH));
+        EndPaint(hwnd,&ps);
+        return 0;
+    }
+    case WM_TIMER:
+        DestroyWindow(hwnd);
+        return 0;
+    case WM_NCDESTROY:
+        if(windowOutline==hwnd) windowOutline=nullptr;
+        break;
+    }
+    return DefWindowProc(hwnd,msg,wp,lp);
+}
+
+void showWindowOutline(const RECT& rect){
+    int width=rect.right-rect.left,height=rect.bottom-rect.top;
+    HWND hwnd=CreateWindowEx(WS_EX_TOPMOST|WS_EX_NOACTIVATE|WS_EX_TOOLWINDOW|WS_EX_LAYERED|WS_EX_TRANSPARENT,
+        outlineClass,L"",WS_POPUP,rect.left,rect.top,width,height,home,nullptr,GetModuleHandle(nullptr),nullptr);
+    if(!hwnd) return;
+    int stroke=max(2,MulDiv(2,GetDpiForWindow(hwnd),96));
+    if(width<=stroke*2 || height<=stroke*2){
+        DestroyWindow(hwnd);
+        return;
+    }
+    HRGN frame=CreateRectRgn(0,0,width,height);
+    HRGN inside=CreateRectRgn(stroke,stroke,width-stroke,height-stroke);
+    bool shaped=frame && inside && CombineRgn(frame,frame,inside,RGN_DIFF)!=ERROR &&
+                SetWindowRgn(hwnd,frame,FALSE);
+    if(inside) DeleteObject(inside);
+    if(!shaped && frame) DeleteObject(frame);
+    if(!shaped || !SetLayeredWindowAttributes(hwnd,0,255,LWA_ALPHA) || !SetTimer(hwnd,1,outlineDurationMs,nullptr)){
+        DestroyWindow(hwnd);
+        return;
+    }
+    windowOutline=hwnd;
+    ShowWindow(hwnd,SW_SHOWNOACTIVATE);
+    UpdateWindow(hwnd);
+}
+
+void captureForeground(){
+    HWND window=GetForegroundWindow();
+    RECT bounds{},desktop=virtualScreen();
+    if(!window || window==GetShellWindow() || window==GetDesktopWindow() ||
+       !IsWindowVisible(window) || IsIconic(window) || !windowBounds(window,bounds) ||
+       !IntersectRect(&area,&bounds,&desktop)){
+        finish(false,tr(L"没有可截图的前台窗口。",L"No foreground window to capture."));
+        return;
+    }
+    w=area.right-area.left;
+    h=area.bottom-area.top;
+    if(1LL*w*h>20000000){
+        finish(false,tr(L"窗口截图最多支持 2000 万像素。",L"Window captures are limited to 20 million pixels."));
+        return;
+    }
+    if(windowOutline){
+        DestroyWindow(windowOutline);
+        DwmFlush();
+    }
+    bool captured=createCaptureBuffer() && readScreen();
+    if(captured){
+        result.assign(pixels,pixels+size_t(w)*h);
+        showWindowOutline(area);
+    }
+    finish(captured,captured?nullptr:tr(L"无法截取当前窗口。",L"Could not capture the foreground window."));
 }
 
 bool nextProbe(POINT& point){
@@ -754,12 +978,7 @@ void start(){
         finish(false,tr(L"无法创建托盘图标且快捷键不足，请退出其他卷影实例后重试。",L"Tray and shortcuts unavailable. Close other instances and retry."));
         return;
     }
-    BITMAPINFO info{};
-    info.bmiHeader={sizeof(BITMAPINFOHEADER),w,-h,1,32,BI_RGB};
-    buffer=CreateCompatibleDC(nullptr);
-    bitmap=CreateDIBSection(buffer,&info,DIB_RGB_COLORS,(void**)&pixels,nullptr,0);
-    original=SelectObject(buffer,bitmap);
-    if(!original || !readScreen()){
+    if(!createCaptureBuffer() || !readScreen()){
         finish(false,tr(L"无法捕获屏幕。",L"Screen capture failed."));
         return;
     }
@@ -804,8 +1023,7 @@ BOOL CALLBACK cacheWindow(HWND win,LPARAM){
     DwmGetWindowAttribute(win,DWMWA_CLOAKED,&hidden,sizeof(hidden));
     if(hidden || (GetWindowLong(win,GWL_EXSTYLE)&WS_EX_TRANSPARENT)) return TRUE;
     RECT r;
-    if(FAILED(DwmGetWindowAttribute(win,DWMWA_EXTENDED_FRAME_BOUNDS,&r,sizeof(r)))) GetWindowRect(win,&r);
-    windows.push_back({win,r});
+    if(windowBounds(win,r)) windows.push_back({win,r});
     return TRUE;
 }
 
@@ -936,9 +1154,9 @@ void suggest(HWND hwnd,POINT p){
 }
 
 bool preparePreview(){
-    int width=GetSystemMetrics(SM_CXVIRTUALSCREEN),height=GetSystemMetrics(SM_CYVIRTUALSCREEN);
-    int x=GetSystemMetrics(SM_XVIRTUALSCREEN),y=GetSystemMetrics(SM_YVIRTUALSCREEN);
-    screenRect={x,y,x+width,y+height};
+    screenRect=virtualScreen();
+    int x=screenRect.left,y=screenRect.top;
+    int width=screenRect.right-x,height=screenRect.bottom-y;
     HDC dc=GetDC(nullptr);
     area=oldTip=RECT{};
     pendingMove=false;
@@ -1093,10 +1311,49 @@ LRESULT CALLBACK selectProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
     return DefWindowProc(hwnd,msg,wp,lp);
 }
 
-constexpr COLORREF surface=RGB(250,251,253), panel=RGB(255,255,255),
-    band=RGB(242,246,250), outline=RGB(211,220,230),
-    steel=RGB(40,112,179), charcoal=RGB(36,48,62), white=RGB(255,255,255);
-HFONT boldFont,actionFont,symbolFont;
+struct Palette {
+    COLORREF surface,panel,field,outline,border,text,muted,accent;
+    COLORREF tab,tabHover,tabPressed,tabText,buttonHover,buttonPressed,titleHover;
+};
+constexpr Palette lightPalette{
+    RGB(250,251,253),RGB(255,255,255),RGB(255,255,255),RGB(211,220,230),
+    RGB(179,192,207),RGB(36,48,62),RGB(96,96,96),RGB(40,112,179),
+    RGB(228,241,254),RGB(210,232,253),RGB(193,220,246),RGB(30,74,118),
+    RGB(232,244,255),RGB(205,228,248),RGB(227,233,240)
+};
+constexpr Palette darkPalette{
+    RGB(28,30,34),RGB(35,38,43),RGB(43,47,53),RGB(60,65,73),
+    RGB(92,100,112),RGB(235,238,242),RGB(173,182,194),RGB(133,190,248),
+    RGB(44,66,91),RGB(51,77,105),RGB(61,90,122),RGB(209,231,255),
+    RGB(47,60,75),RGB(55,72,91),RGB(54,59,67)
+};
+const Palette& palette(){return darkAppearance?darkPalette:lightPalette;}
+
+bool useDarkAppearance(Appearance preference,bool systemDark){
+    return preference==Appearance::dark || (preference==Appearance::system && systemDark);
+}
+
+void updateLinkColors(){
+    LITEM link{};
+    link.mask=LIF_ITEMINDEX|LIF_STATE;
+    link.stateMask=LIS_DEFAULTCOLORS;
+    link.state=darkAppearance?LIS_DEFAULTCOLORS:0;
+    for(int id:{210,211}) SendDlgItemMessage(home,id,LM_SETITEM,0,(LPARAM)&link);
+}
+
+void refreshAppearance(){
+    DWORD light=1,size=sizeof(light);
+    if(appearance==Appearance::system)
+        RegGetValue(HKEY_CURRENT_USER,L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+            L"AppsUseLightTheme",RRF_RT_REG_DWORD,nullptr,&light,&size);
+    bool dark=useDarkAppearance(appearance,light==0);
+    if(dark==darkAppearance) return;
+    darkAppearance=dark;
+    updateLinkColors();
+    RedrawWindow(home,nullptr,nullptr,RDW_INVALIDATE|RDW_ALLCHILDREN|RDW_ERASE);
+}
+HFONT boldFont,symbolFont;
+constexpr int homeHeight=234, formatY=144, savePreviewY=173, captureButtonY=202;
 RECT box(int x,int y,int width,int height){
     return {s(x),s(y),s(x+width),s(y+height)};
 }
@@ -1118,26 +1375,124 @@ void writeLabel(HDC dc,RECT r,LPCWSTR text,HFONT font,COLORREF color,UINT align=
     DrawText(dc,text,-1,&r,DT_SINGLELINE|DT_VCENTER|align);
 }
 
+void drawComboText(HWND combo,HDC dc,RECT r,int index,COLORREF color){
+    if(index==CB_ERR) return;
+    wchar_t text[64]{};
+    SendMessage(combo,CB_GETLBTEXT,index,(LPARAM)text);
+    r.left+=s(5);
+    writeLabel(dc,r,text,(HFONT)SendMessage(combo,WM_GETFONT,0,0),color,DT_NOPREFIX|DT_END_ELLIPSIS);
+}
+
+void drawComboItem(const DRAWITEMSTRUCT& item){
+    const auto& colors=palette();
+    bool selected=(item.itemState&ODS_SELECTED)!=0;
+    bool disabled=!IsWindowEnabled(item.hwndItem);
+    COLORREF background=selected?(darkAppearance?colors.tabPressed:GetSysColor(COLOR_HIGHLIGHT)):
+        darkAppearance?colors.field:GetSysColor(COLOR_WINDOW);
+    COLORREF text=disabled?colors.muted:selected && !darkAppearance?GetSysColor(COLOR_HIGHLIGHTTEXT):colors.text;
+    int state=SaveDC(item.hDC);
+    paintBox(item.hDC,item.rcItem,background);
+    drawComboText(item.hwndItem,item.hDC,item.rcItem,int(item.itemID),text);
+    if((item.itemState&ODS_FOCUS) && !(item.itemState&ODS_NOFOCUSRECT)) DrawFocusRect(item.hDC,&item.rcItem);
+    RestoreDC(item.hDC,state);
+}
+
+void drawDarkCombo(HWND hwnd,HDC dc){
+    const auto& colors=palette();
+    RECT field;
+    GetClientRect(hwnd,&field);
+    bool enabled=IsWindowEnabled(hwnd);
+    bool focus=GetFocus()==hwnd;
+    paintBox(dc,field,enabled?colors.field:colors.panel,focus?colors.accent:colors.border);
+    int x=field.right-s(11),y=(field.top+field.bottom)/2;
+    RECT text=field;
+    text.right-=s(20);
+    drawComboText(hwnd,dc,text,int(SendMessage(hwnd,CB_GETCURSEL,0,0)),enabled?colors.text:colors.muted);
+    POINT arrow[]={{x-s(3),y-s(1)},{x,y+s(2)},{x+s(3),y-s(1)}};
+    SetDCPenColor(dc,enabled?colors.text:colors.muted);
+    SelectObject(dc,GetStockObject(DC_PEN));
+    Polyline(dc,arrow,_countof(arrow));
+}
+
+LRESULT CALLBACK comboProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp,UINT_PTR,DWORD_PTR){
+    if(darkAppearance){
+        if(msg==WM_ERASEBKGND) return TRUE;
+        if(msg==WM_PAINT){
+            PAINTSTRUCT ps;
+            HDC dc=BeginPaint(hwnd,&ps);
+            drawDarkCombo(hwnd,dc);
+            EndPaint(hwnd,&ps);
+            return 0;
+        }
+        if(msg==WM_PRINTCLIENT){
+            HDC dc=(HDC)wp;
+            int state=SaveDC(dc);
+            drawDarkCombo(hwnd,dc);
+            RestoreDC(dc,state);
+            return 0;
+        }
+        if(msg==WM_CTLCOLORLISTBOX){
+            HDC dc=(HDC)wp;
+            SetBkColor(dc,palette().field);
+            SetDCBrushColor(dc,palette().field);
+            return (LRESULT)GetStockObject(DC_BRUSH);
+        }
+    }
+    LRESULT handled=DefSubclassProc(hwnd,msg,wp,lp);
+    if(darkAppearance && (msg==CB_SETCURSEL || msg==WM_SETFOCUS || msg==WM_KILLFOCUS || msg==WM_ENABLE))
+        InvalidateRect(hwnd,nullptr,FALSE);
+    return handled;
+}
+
+void drawDarkCheckbox(const NMCUSTOMDRAW& item){
+    const auto& colors=palette();
+    int state=SaveDC(item.hdc);
+    bool checked=SendMessage(item.hdr.hwndFrom,BM_GETCHECK,0,0)==BST_CHECKED;
+    bool pressed=(item.uItemState&CDIS_SELECTED)!=0;
+    bool hot=(item.uItemState&CDIS_HOT)!=0;
+    int x=item.rc.left+1,y=(item.rc.top+item.rc.bottom-s(12))/2;
+    RECT square{x,y,x+s(12),y+s(12)};
+    paintBox(item.hdc,item.rc,colors.panel);
+    paintBox(item.hdc,square,checked?(pressed?colors.tabText:colors.accent):hot?colors.buttonHover:colors.field,
+        checked||hot?colors.accent:colors.border);
+    if(checked){
+        POINT mark[]={{x+s(3),y+s(6)},{x+s(5),y+s(8)},{x+s(9),y+s(4)}};
+        SetDCPenColor(item.hdc,colors.surface);
+        SelectObject(item.hdc,GetStockObject(DC_PEN));
+        Polyline(item.hdc,mark,_countof(mark));
+    }
+    RECT label=item.rc;
+    label.left=x+s(16);
+    wchar_t text[64]{};
+    GetWindowText(item.hdr.hwndFrom,text,_countof(text));
+    writeLabel(item.hdc,label,text,(HFONT)SendMessage(item.hdr.hwndFrom,WM_GETFONT,0,0),colors.text);
+    if((item.uItemState&CDIS_FOCUS) && !(SendMessage(item.hdr.hwndFrom,WM_QUERYUISTATE,0,0)&UISF_HIDEFOCUS)){
+        SIZE extent{};
+        GetTextExtentPoint32(item.hdc,text,int(wcslen(text)),&extent);
+        label.right=min(label.right,label.left+extent.cx+s(2));
+        InflateRect(&label,0,-s(3));
+        DrawFocusRect(item.hdc,&label);
+    }
+    RestoreDC(item.hdc,state);
+}
+
 void drawHome(HWND hwnd){
+    const auto& colors=palette();
     PAINTSTRUCT ps;
     HDC dc=BeginPaint(hwnd,&ps);
     int state=SaveDC(dc);
-    paintBox(dc,box(0,0,385,241),surface,outline);
-    DrawIconEx(dc,s(8),s(6),LoadIcon(GetModuleHandle(nullptr),MAKEINTRESOURCE(101)),s(18),s(18),0,nullptr,DI_NORMAL);
-    writeLabel(dc,box(32,0,225,30),appName(),boldFont,charcoal);
-    paintBox(dc,box(5,56,375,128),panel,outline);
-    paintBox(dc,box(6,57,373,26),band);
-    writeLabel(dc,box(10,57,22,26),activePage==0?L"\xE74E":activePage==1?L"\xE765":activePage==2?L"\xE713":L"\xE946",symbolFont,steel,DT_CENTER);
+    paintBox(dc,box(0,0,385,homeHeight),colors.surface,colors.outline);
+    writeLabel(dc,box(16,0,240,30),appName(),boldFont,colors.text);
+    paintBox(dc,box(5,56,375,140),colors.panel,colors.outline);
     if(activePage==0){
-        paintBox(dc,box(79,96,162,26),white,RGB(179,192,207));
-        paintBox(dc,box(185,139,1,18),outline);
-        writeLabel(dc,box(189,135,20,26),L"\xE946",symbolFont,RGB(101,111,122),DT_CENTER);
+        paintBox(dc,box(79,73,151,26),colors.field,colors.border);
+        paintBox(dc,box(16,137,359,1),colors.outline);
+        writeLabel(dc,box(16,savePreviewY,18,18),L"\xE946",symbolFont,colors.muted,DT_CENTER);
     }else if(activePage==1){
-        paintBox(dc,box(272,97,1,65),outline);
+        paintBox(dc,box(276,64,1,82),colors.outline);
     }else if(activePage==2){
-        paintBox(dc,box(164,96,1,73),outline);
+        paintBox(dc,box(164,72,1,99),colors.outline);
     }
-    paintBox(dc,box(5,189,375,47),band,outline);
     RestoreDC(dc,state);
     EndPaint(hwnd,&ps);
 }
@@ -1160,6 +1515,7 @@ LRESULT CALLBACK buttonProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp,UINT_PTR,DWOR
 }
 
 void drawButton(const DRAWITEMSTRUCT& item){
+    const auto& colors=palette();
     HDC dc=item.hDC;
     int state=SaveDC(dc);
     RECT r=item.rcItem;
@@ -1171,30 +1527,20 @@ void drawButton(const DRAWITEMSTRUCT& item){
     UINT flags=DT_CENTER|((item.itemState&ODS_NOACCEL)?DT_HIDEPREFIX:0);
     if(id>=50 && id<=53){
         bool active=id==50+activePage;
-        paintBox(dc,r,pressed?RGB(193,220,246):hot?RGB(210,232,253):active?RGB(228,241,254):surface);
-        writeLabel(dc,r,text,labelFont,active?RGB(30,74,118):charcoal,flags);
+        paintBox(dc,r,pressed?colors.tabPressed:hot?colors.tabHover:active?colors.tab:colors.surface);
+        writeLabel(dc,r,text,labelFont,active?colors.tabText:colors.text,flags);
     }else if(id>=40 && id<=42){
         bool closeHot=id==42 && (pressed || hot);
-        paintBox(dc,r,closeHot?(pressed?RGB(182,30,42):RGB(218,41,53)):pressed?outline:hot?RGB(227,233,240):surface);
-        writeLabel(dc,r,id==40?L"\xE921":id==41?L"\xE922":L"\xE8BB",symbolFont,id==41?RGB(178,188,198):closeHot?white:charcoal,DT_CENTER);
-    }else if(id==10){
-        paintBox(dc,r,pressed?RGB(20,82,143):hot?RGB(18,97,172):steel);
-        int x=s(12),y=s(15),size=s(17),len=s(6),t=s(2);
-        for(int i:{0,1}) for(int j:{0,1}){
-            int a=x+i*(size-t),b=y+j*(size-t);
-            paintBox(dc,{a,y+j*(size-len),a+t,y+j*(size-len)+len},white);
-            paintBox(dc,{x+i*(size-len),b,x+i*(size-len)+len,b+t},white);
-        }
-        r.left=s(32);
-        r.right-=s(6);
-        writeLabel(dc,r,text,actionFont,white,DT_CENTER);
+        paintBox(dc,r,closeHot?(pressed?RGB(182,30,42):RGB(218,41,53)):pressed?colors.outline:hot?colors.titleHover:colors.surface);
+        writeLabel(dc,r,id==40?L"\xE921":id==41?L"\xE922":L"\xE8BB",symbolFont,
+            id==41?colors.border:closeHot?RGB(255,255,255):colors.text,DT_CENTER);
     }else{
-        paintBox(dc,r,pressed?RGB(205,228,248):hot?RGB(232,244,255):panel,hot?steel:RGB(179,192,207));
-        {
+        paintBox(dc,r,pressed?colors.buttonPressed:hot?colors.buttonHover:colors.panel,hot?colors.accent:colors.border);
+        if(id==11 || id==12){
             Gdiplus::Graphics g(dc);
             g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
             g.ScaleTransform(uiDpi/120.f,uiDpi/120.f);
-            Gdiplus::Pen pen(Gdiplus::Color(40,112,179),1.35f);
+            Gdiplus::Pen pen(Gdiplus::Color(GetRValue(colors.accent),GetGValue(colors.accent),GetBValue(colors.accent)),1.35f);
             pen.SetLineJoin(Gdiplus::LineJoinRound);
             if(id==11){
                 Gdiplus::Point points[]={{9,22},{9,10},{14,10},{16,12},{24,12},{24,22}};
@@ -1208,9 +1554,9 @@ void drawButton(const DRAWITEMSTRUCT& item){
                 g.DrawLine(&pen,13,21,15,19);
                 g.DrawLine(&pen,15,23,17,20);
             }
+            r.left=s(22);
         }
-        r.left=s(22);
-        writeLabel(dc,r,text,labelFont,charcoal,flags);
+        writeLabel(dc,r,text,labelFont,colors.text,flags);
     }
     if((item.itemState&ODS_FOCUS) && !(item.itemState&ODS_NOFOCUSRECT)){
         RECT focus=item.rcItem;
@@ -1256,7 +1602,7 @@ void closeHome(HWND hwnd){
 void createControls();
 
 void releaseControlFonts(){
-    for(HFONT* font:{&labelFont,&boldFont,&actionFont,&symbolFont}){
+    for(HFONT* font:{&labelFont,&boldFont,&symbolFont}){
         if(*font) DeleteObject(*font);
         *font=nullptr;
     }
@@ -1284,11 +1630,21 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
         return 0;
     }
     switch(msg){
+    case WM_SETTINGCHANGE:
+    case WM_THEMECHANGED:
+        if(appearance==Appearance::system) refreshAppearance();
+        break;
     case WM_SHOWWINDOW:
         if(wp){
             KillTimer(hwnd,idleTimer);
+            refreshAppearance();
             if(!folderEdit) createControls();
-        }else if(!busy) SetTimer(hwnd,idleTimer,idleDelayMs,nullptr);
+            showSavePreview();
+            SetTimer(hwnd,datePreviewTimer,1000,nullptr);
+        }else{
+            KillTimer(hwnd,datePreviewTimer);
+            if(!busy) SetTimer(hwnd,idleTimer,idleDelayMs,nullptr);
+        }
         break;
     case WM_PAINT: drawHome(hwnd);return 0;
     case WM_CLOSE:
@@ -1298,11 +1654,19 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
     case WM_NCHITTEST:{
         POINT p{short(LOWORD(lp)),short(HIWORD(lp))};
         ScreenToClient(hwnd,&p);
-        if(p.y<s(30) && p.x<s(276)) return p.x<s(34)?HTSYSMENU:HTCAPTION;
+        if(p.y<s(30) && p.x<s(276)) return HTCAPTION;
         return HTCLIENT;
     }
     case WM_NOTIFY:{
         auto header=reinterpret_cast<NMHDR*>(lp);
+        if(darkAppearance && header->code==NM_CUSTOMDRAW &&
+           (GetWindowLong(header->hwndFrom,GWL_STYLE)&BS_TYPEMASK)==BS_AUTOCHECKBOX){
+            const auto& item=*(NMCUSTOMDRAW*)lp;
+            if(item.dwDrawStage==CDDS_PREPAINT){
+                drawDarkCheckbox(item);
+                return CDRF_SKIPDEFAULT;
+            }
+        }
         if((header->idFrom==210 || header->idFrom==211) &&
            (header->code==NM_CLICK || header->code==NM_RETURN)){
             LPCWSTR url=header->idFrom==210?L"https://github.com/BearCubConstellation":L"https://github.com/BearCubConstellation/JuanYing";
@@ -1312,16 +1676,31 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
         }
         break;
     }
-    case WM_DRAWITEM:
-        drawButton(*(DRAWITEMSTRUCT*)lp);
+    case WM_MEASUREITEM:{
+        auto& item=*(MEASUREITEMSTRUCT*)lp;
+        if(item.CtlType!=ODT_COMBOBOX) break;
+        item.itemHeight=s(21);
         return TRUE;
+    }
+    case WM_DRAWITEM:{
+        const auto& item=*(DRAWITEMSTRUCT*)lp;
+        if(item.CtlType==ODT_COMBOBOX) drawComboItem(item);
+        else if(item.CtlType==ODT_BUTTON) drawButton(item);
+        else break;
+        return TRUE;
+    }
+    case WM_CTLCOLORLISTBOX:
+    case WM_CTLCOLOREDIT:
     case WM_CTLCOLORSTATIC:{
-        HWND child=(HWND)lp;
-        int id=GetDlgCtrlID(child);
-        COLORREF fill=(id==208 || id==207 || id==204 || id==30 || id==34 || id==35 || child==shortcutStatus)?band:panel;
-        SetTextColor((HDC)wp,id==208?RGB(96,96,96):charcoal);
-        SetBkColor((HDC)wp,fill);
-        SetDCBrushColor((HDC)wp,fill);
+        if(msg==WM_CTLCOLORLISTBOX && !darkAppearance) break;
+        const auto& colors=palette();
+        int id=GetDlgCtrlID((HWND)lp);
+        COLORREF text=(id==208 || id==savePreviewEdit)?colors.muted:colors.text;
+        if(darkAppearance && (id==210 || id==211)) text=colors.accent;
+        COLORREF background=msg==WM_CTLCOLORSTATIC?colors.panel:colors.field;
+        SetTextColor((HDC)wp,text);
+        SetBkColor((HDC)wp,background);
+        SetDCBrushColor((HDC)wp,background);
         return (LRESULT)GetStockObject(DC_BRUSH);
     }
 
@@ -1344,7 +1723,7 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
             SetFocus(GetDlgItem(hwnd,LOWORD(wp)));
             return 0;
         }
-        if((LOWORD(wp)==201 && HIWORD(wp)==CBN_SELCHANGE) ||
+        if(((LOWORD(wp)==201 || LOWORD(wp)==appearanceBox) && HIWORD(wp)==CBN_SELCHANGE) ||
            ((LOWORD(wp)==202 || LOWORD(wp)==203 || LOWORD(wp)==206) && HIWORD(wp)==BN_CLICKED))
             changeSettings(LOWORD(wp));
         if(LOWORD(wp)==11) chooseFolder();
@@ -1352,19 +1731,43 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
         if(LOWORD(wp)==13 && HIWORD(wp)==EN_CHANGE) folderChanged();
         if(LOWORD(wp)==14 && HIWORD(wp)==CBN_SELCHANGE){
             remember(L"Format",DWORD(SendMessage(formatBox,CB_GETCURSEL,0,0)));
-            showFilename();
+            showSavePreview();
         }
-        if(LOWORD(wp)>=20 && LOWORD(wp)<=27 &&
-           HIWORD(wp)==((LOWORD(wp)%4==0)?CBN_SELCHANGE:BN_CLICKED)) bindShortcuts(true);
+        if(LOWORD(wp)==dateFolderCheck && HIWORD(wp)==BN_CLICKED){
+            dateFoldersEnabled=IsDlgButtonChecked(home,dateFolderCheck)==BST_CHECKED;
+            remember(L"DateFolders",dateFoldersEnabled);
+            EnableWindow(GetDlgItem(home,dateFolderBox),dateFoldersEnabled);
+            showSavePreview();
+        }
+        if(LOWORD(wp)==dateFolderBox && HIWORD(wp)==CBN_SELCHANGE){
+            int selection=int(SendDlgItemMessage(home,dateFolderBox,CB_GETCURSEL,0,0));
+            if(selection>=0){
+                dateGrouping=DateGrouping(selection);
+                remember(L"DateGrouping",selection+1);
+                showSavePreview();
+            }
+        }
+        if(LOWORD(wp)>=firstShortcutControl && LOWORD(wp)<endShortcutControls &&
+           HIWORD(wp)==((LOWORD(wp)-firstShortcutControl)%controlsPerShortcut==0?CBN_SELCHANGE:BN_CLICKED))
+            bindShortcuts(true);
+        if(LOWORD(wp)==18 && !busy && IsWindowEnabled(hwnd)){
+            busy=true;
+            captureForeground();
+            return 0;
+        }
         if((LOWORD(wp)==10 || LOWORD(wp)==17) && !busy && IsWindowEnabled(hwnd)){
             singleShot=LOWORD(wp)==17;
             busy=true;
+            if(windowOutline) DestroyWindow(windowOutline);
             ShowWindow(hwnd,SW_HIDE);
             if(!SetTimer(hwnd,4,120,nullptr)) SendMessage(hwnd,WM_TIMER,4,0);
         }
         return 0;
     case WM_TIMER:
-        if(wp==idleTimer){
+        if(wp==datePreviewTimer){
+            if(activePage==0) showSavePreview();
+        }
+        else if(wp==idleTimer){
             KillTimer(hwnd,idleTimer);
             releaseIdleResources();
         }
@@ -1428,7 +1831,8 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
                 SetForegroundWindow(hwnd);
             }else if(lp==WM_RBUTTONUP){
                 HMENU menu=CreatePopupMenu();
-                AppendMenu(menu,MF_STRING,10,tr(L"开始长截图",L"Start capture"));
+                AppendMenu(menu,MF_STRING,10,tr(L"长截图",L"Scrolling capture"));
+                AppendMenu(menu,MF_STRING,17,tr(L"截图",L"Screenshot"));
                 AppendMenu(menu,MF_STRING,52,tr(L"设置",L"Settings"));
                 AppendMenu(menu,MF_SEPARATOR,0,nullptr);
                 AppendMenu(menu,MF_STRING,16,tr(L"退出",L"Exit"));
@@ -1444,7 +1848,10 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
         }
         return 0;
     case WM_HOTKEY:
-        if((wp==4 || wp==5) && !recording) return SendMessage(hwnd,WM_COMMAND,wp==5?17:10,0);
+        if(!recording && wp>=firstShortcut && wp<firstShortcut+shortcutCount){
+            PostMessage(hwnd,WM_COMMAND,shortcuts[wp-firstShortcut].command,0);
+            return 0;
+        }
         if(recording && (wp<=3 || (HIWORD(lp)==VK_F8 && !LOWORD(lp)))){
             if(wp==2) finish(false);
             else if(settling) finish(true);
@@ -1457,13 +1864,25 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
     case WM_ENDSESSION:
         if(wp) releaseMouse();
         return 0;
-    case WM_DESTROY: Shell_NotifyIcon(NIM_DELETE,&tray); releaseMouse(); UnregisterHotKey(hwnd,4); UnregisterHotKey(hwnd,5); PostQuitMessage(0);return 0;
+    case WM_DESTROY: Shell_NotifyIcon(NIM_DELETE,&tray); releaseMouse(); unbindShortcuts(); PostQuitMessage(0);return 0;
     }
     return DefWindowProc(hwnd,msg,wp,lp);
 }
 
 int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,LPWSTR args,int){
     if(wcscmp(args,L"--test")==0){
+        if(useDarkAppearance(Appearance::system,false) || !useDarkAppearance(Appearance::system,true) ||
+           useDarkAppearance(Appearance::light,true) || !useDarkAppearance(Appearance::dark,false)) return 29;
+        SYSTEMTIME date{2026,12,3,23};
+        const LPCWSTR expectedFolders[]={L"26-12",L"26-12-4",L"26-12-23",L"26-12\\4",L"26-12\\12-23",L"26-12\\4\\12-23"};
+        for(int i=0;i<int(_countof(expectedFolders));++i)
+            if(dateSubfolder(date,DateGrouping(i))!=expectedFolders[i]) return 25;
+        date={2026,12,0,6};
+        if(dateSubfolder(date,DateGrouping::week)!=L"26-12-1") return 26;
+        date={2026,12,1,7};
+        if(dateSubfolder(date,DateGrouping::week)!=L"26-12-2") return 27;
+        date={2027,5,1,31};
+        if(dateSubfolder(date,DateGrouping::week)!=L"27-05-6") return 28;
         if(shortcutKey(0) || shortcutKey(1)!=VK_F1 || shortcutKey(12)!=VK_F12 ||
            shortcutKey(13)!='A' || shortcutKey(38)!='Z' || shortcutKey(39)!='0' ||
            shortcutKey(48)!='9' || shortcutKey(49)) return 24;
@@ -1611,6 +2030,11 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,LPWSTR args,int){
         return 0;
     }
     english=setting(L"English")!=0;
+    DWORD savedAppearance=setting(L"Appearance");
+    if(savedAppearance<=DWORD(Appearance::dark)) appearance=Appearance(savedAppearance);
+    dateFoldersEnabled=setting(L"DateFolders")!=0;
+    DWORD grouping=setting(L"DateGrouping");
+    if(grouping && grouping<=_countof(dateGroupingLabels)) dateGrouping=DateGrouping(grouping-1);
     autoCopy=!setting(L"DisableCopy");
     notifySaved=!setting(L"DisableNotifications");
     taskbarCreated=RegisterWindowMessage(L"TaskbarCreated");
@@ -1619,6 +2043,9 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,LPWSTR args,int){
     Gdiplus::GdiplusStartup(&token,&input,nullptr);
     WNDCLASS wc{};
     wc.hInstance=instance;
+    wc.lpfnWndProc=outlineProc;
+    wc.lpszClassName=outlineClass;
+    RegisterClass(&wc);
     wc.lpfnWndProc=selectProc;
     wc.lpszClassName=L"JuanSelect";
     wc.hCursor=LoadCursor(nullptr,IDC_CROSS);
@@ -1638,8 +2065,9 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,LPWSTR args,int){
     RECT work{};
     SystemParametersInfo(SPI_GETWORKAREA,0,&work,0);
     home=CreateWindow(wc.lpszClassName,appName(),style,
-        work.left+(work.right-work.left-s(385))/2,work.top+(work.bottom-work.top-s(241))/2,
-        s(385),s(241),nullptr,nullptr,instance,nullptr);
+        work.left+(work.right-work.left-s(385))/2,work.top+(work.bottom-work.top-s(homeHeight))/2,
+        s(385),s(homeHeight),nullptr,nullptr,instance,nullptr);
+    refreshAppearance();
     BOOL disableTransitions=TRUE;
     DwmSetWindowAttribute(home,DWMWA_TRANSITIONS_FORCEDISABLED,&disableTransitions,sizeof(disableTransitions));
     NONCLIENTMETRICS metrics{sizeof(metrics)};
@@ -1680,7 +2108,6 @@ void createControls(){
     };
     labelFont=makeFont(12,FW_NORMAL,L"Microsoft YaHei UI");
     boldFont=makeFont(12,FW_SEMIBOLD,L"Microsoft YaHei UI");
-    actionFont=makeFont(13,FW_SEMIBOLD,L"Microsoft YaHei UI");
     symbolFont=makeFont(13,FW_NORMAL,L"Segoe MDL2 Assets");
     auto control=[&](LPCWSTR type,LPCWSTR text,DWORD flags,int x,int y,int width,int height,int id,HFONT font=nullptr){
         RECT r=box(x,y,width,height);
@@ -1690,56 +2117,63 @@ void createControls(){
         SendMessage(item,WM_SETFONT,(WPARAM)(font?font:labelFont),TRUE);
         if((flags&BS_TYPEMASK)==BS_OWNERDRAW && !lstrcmp(type,L"BUTTON"))
             SetWindowSubclass(item,buttonProc,1,0);
+        if(!lstrcmp(type,L"COMBOBOX")) SetWindowSubclass(item,comboProc,1,0);
         return item;
     };
     control(L"BUTTON",L"",BS_OWNERDRAW,276,1,36,29,40);
     control(L"BUTTON",L"",BS_OWNERDRAW|WS_DISABLED,312,1,36,29,41);
     control(L"BUTTON",L"",BS_OWNERDRAW,348,1,36,29,42);
     for(int i=0;i<4;i++) control(L"BUTTON",L"",WS_TABSTOP|BS_OWNERDRAW,0,30,0,26,50+i,labelFont);
-    control(L"STATIC",L"",SS_CENTERIMAGE,35,58,310,24,30,boldFont);
-    control(L"STATIC",L"",SS_CENTERIMAGE,16,96,62,26,31);
+    control(L"STATIC",L"",SS_CENTERIMAGE,16,73,62,26,31);
     wchar_t folder[MAX_PATH]{};
     readFolder(folder);
-    folderEdit=control(L"EDIT",folder,WS_TABSTOP|ES_AUTOHSCROLL,82,100,156,20,13);
+    folderEdit=control(L"EDIT",folder,WS_TABSTOP|ES_AUTOHSCROLL,82,77,145,20,13);
     SendMessage(folderEdit,EM_SETLIMITTEXT,MAX_PATH-1,0);
-    control(L"BUTTON",L"",WS_TABSTOP|BS_OWNERDRAW,244,96,70,26,11);
-    control(L"BUTTON",L"",WS_TABSTOP|BS_OWNERDRAW,316,96,59,26,12);
-    control(L"STATIC",L"",SS_CENTERIMAGE,16,135,62,26,32);
-    DWORD combo=WS_TABSTOP|CBS_DROPDOWNLIST|WS_VSCROLL;
-    formatBox=control(L"COMBOBOX",L"",combo,79,135,98,160,14);
+    control(L"BUTTON",L"",WS_TABSTOP|BS_OWNERDRAW,233,73,70,26,11);
+    control(L"BUTTON",L"",WS_TABSTOP|BS_OWNERDRAW,305,73,70,26,12);
+    DWORD combo=WS_TABSTOP|CBS_DROPDOWNLIST|CBS_OWNERDRAWFIXED|CBS_HASSTRINGS|WS_VSCROLL;
+    control(L"BUTTON",L"",BS_AUTOCHECKBOX|WS_TABSTOP,79,105,164,26,dateFolderCheck);
+    HWND dateBox=control(L"COMBOBOX",L"",combo,246,105,129,190,dateFolderBox);
+    SendMessage(dateBox,CB_SETITEMHEIGHT,WPARAM(-1),s(22));
+    CheckDlgButton(home,dateFolderCheck,dateFoldersEnabled);
+    EnableWindow(dateBox,dateFoldersEnabled);
+    control(L"STATIC",L"",SS_CENTERIMAGE,16,formatY,62,26,32);
+    formatBox=control(L"COMBOBOX",L"",combo,79,formatY,98,160,14);
     SendMessage(formatBox,CB_SETITEMHEIGHT,WPARAM(-1),s(22));
     for(auto& fmt:formats) SendMessage(formatBox,CB_ADDSTRING,0,(LPARAM)fmt.title);
     DWORD format=setting(L"Format");
     SendMessage(formatBox,CB_SETCURSEL,format<4?format:0,0);
-    control(L"STATIC",L"",SS_CENTERIMAGE,211,135,165,26,33,uiFont);
-    control(L"STATIC",L"",SS_CENTERIMAGE,35,58,129,24,34,boldFont);
+    control(L"EDIT",L"",WS_TABSTOP|ES_READONLY|ES_AUTOHSCROLL,39,savePreviewY+1,336,18,savePreviewEdit);
 
-    control(L"STATIC",L"",SS_CENTERIMAGE,35,58,302,24,204,boldFont);
-    control(L"STATIC",L"",SS_CENTERIMAGE,16,104,142,22,200,uiFont);
-    HWND language=control(L"COMBOBOX",L"",combo,16,132,135,105,201,uiFont);
+    control(L"STATIC",L"",SS_CENTERIMAGE,16,79,142,22,200,uiFont);
+    HWND language=control(L"COMBOBOX",L"",combo,16,107,135,105,201,uiFont);
     SendMessage(language,CB_SETITEMHEIGHT,WPARAM(-1),s(21));
     SendMessage(language,CB_ADDSTRING,0,(LPARAM)L"简体中文");
     SendMessage(language,CB_ADDSTRING,0,(LPARAM)L"English");
     SendMessage(language,CB_SETCURSEL,english,0);
-    control(L"BUTTON",L"",BS_AUTOCHECKBOX|WS_TABSTOP,178,94,196,24,202,uiFont);
-    control(L"BUTTON",L"",BS_AUTOCHECKBOX|WS_TABSTOP,178,122,196,24,203,uiFont);
-    control(L"BUTTON",L"",BS_AUTOCHECKBOX|WS_TABSTOP,178,150,196,24,206,uiFont);
+    control(L"STATIC",L"",SS_CENTERIMAGE,16,134,142,22,appearanceLabel,uiFont);
+    HWND appearanceControl=control(L"COMBOBOX",L"",combo,16,158,135,100,appearanceBox,uiFont);
+    SendMessage(appearanceControl,CB_SETITEMHEIGHT,WPARAM(-1),s(21));
+    control(L"BUTTON",L"",BS_AUTOCHECKBOX|WS_TABSTOP,178,70,196,24,202,uiFont);
+    control(L"BUTTON",L"",BS_AUTOCHECKBOX|WS_TABSTOP,178,98,196,24,203,uiFont);
+    control(L"BUTTON",L"",BS_AUTOCHECKBOX|WS_TABSTOP,178,126,196,24,206,uiFont);
     CheckDlgButton(home,202,startsAtLogin());
     CheckDlgButton(home,203,autoCopy);
     CheckDlgButton(home,206,notifySaved);
 
-    control(L"STATIC",L"",SS_CENTERIMAGE,35,58,180,24,207,boldFont);
-    control(L"STATIC",L"",SS_RIGHT|SS_CENTERIMAGE,223,58,146,24,208);
-    control(L"STATIC",L"",SS_CENTERIMAGE,16,92,354,24,209,boldFont);
-    control(WC_LINK,L"<a id=\"github\">BearCubConstellation</a>  ·  MIT License",WS_TABSTOP,16,122,354,23,210);
-    control(WC_LINK,L"<a id=\"github\">https://github.com/BearCubConstellation/JuanYing</a>",WS_TABSTOP,16,151,354,23,211);
+    control(L"STATIC",L"",SS_RIGHT|SS_CENTERIMAGE,240,99,129,21,208);
+    control(L"STATIC",L"",SS_CENTERIMAGE,16,70,354,24,209,boldFont);
+    control(WC_LINK,L"<a id=\"github\">BearCubConstellation</a>  ·  MIT License",WS_TABSTOP,16,101,220,23,210);
+    control(WC_LINK,L"<a id=\"github\">https://github.com/BearCubConstellation/JuanYing</a>",WS_TABSTOP,16,129,354,23,211);
+    if(darkAppearance) updateLinkColors();
 
-    for(int row:{0,1}){
-        int y=96+row*39,id=20+4*row;
-        control(L"STATIC",L"",SS_CENTERIMAGE,15,y,79,26,38+row);
-        control(L"BUTTON",L"Ctrl",BS_AUTOCHECKBOX|WS_TABSTOP,95,y,55,26,id+1);
-        control(L"BUTTON",L"Alt",BS_AUTOCHECKBOX|WS_TABSTOP,155,y,49,26,id+2);
-        control(L"BUTTON",L"Shift",BS_AUTOCHECKBOX|WS_TABSTOP,208,y,62,26,id+3);
+    for(int row=0;row<shortcutCount;++row){
+        const auto& shortcut=shortcuts[row];
+        int y=63+row*29,id=shortcutControl(row);
+        control(L"STATIC",L"",SS_CENTERIMAGE,15,y,96,26,shortcut.label);
+        control(L"BUTTON",L"Ctrl",BS_AUTOCHECKBOX|WS_TABSTOP,112,y,49,26,id+1);
+        control(L"BUTTON",L"Alt",BS_AUTOCHECKBOX|WS_TABSTOP,165,y,44,26,id+2);
+        control(L"BUTTON",L"Shift",BS_AUTOCHECKBOX|WS_TABSTOP,217,y,55,26,id+3);
         HWND keyBox=control(L"COMBOBOX",L"",combo,282,y,88,230,id);
         SendMessage(keyBox,CB_SETITEMHEIGHT,WPARAM(-1),s(22));
         SendMessage(keyBox,CB_ADDSTRING,0,(LPARAM)L"关闭");
@@ -1749,15 +2183,15 @@ void createControls(){
             else swprintf_s(name,L"%c",shortcutKey(n));
             SendMessage(keyBox,CB_ADDSTRING,0,(LPARAM)name);
         }
-        DWORD mods=setting(row?L"SingleModifiers":L"Modifiers"),key=setting(row?L"SingleKey":L"Key");
+        DWORD mods=setting(shortcut.modifiers),key=setting(shortcut.key);
         CheckDlgButton(home,id+1,(mods&MOD_CONTROL)!=0);
         CheckDlgButton(home,id+2,(mods&MOD_ALT)!=0);
         CheckDlgButton(home,id+3,(mods&MOD_SHIFT)!=0);
         SendMessage(keyBox,CB_SETCURSEL,shortcutKey(int(key))?key:0,0);
     }
-    shortcutStatus=control(L"STATIC",L"",SS_RIGHT|SS_CENTERIMAGE,165,58,205,24,37,uiFont);
-    control(L"STATIC",L"",SS_CENTER|SS_CENTERIMAGE,8,190,232,45,35,uiFont);
-    control(L"BUTTON",L"",BS_OWNERDRAW|WS_TABSTOP,243,189,137,47,10);
+    shortcutStatus=control(L"STATIC",L"",SS_RIGHT|SS_CENTERIMAGE,15,148,355,19,37,uiFont);
+    control(L"BUTTON",L"",BS_OWNERDRAW|WS_TABSTOP,233,captureButtonY,70,26,10);
+    control(L"BUTTON",L"",BS_OWNERDRAW|WS_TABSTOP,305,captureButtonY,70,26,17);
     translateHome();
     selectPage(activePage);
 }
