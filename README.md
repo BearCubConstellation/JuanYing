@@ -19,6 +19,20 @@ Choose **Scrolling** or **Screenshot**, then click the suggested region or drag 
 
 Scrolling is vertical only. A page that cannot scroll is saved as a single screenshot.
 
+## Screenshots
+
+### Home
+
+![JuanYing Home tab showing autosave and the destination preview](image/home-en.png)
+
+### Shortcut
+
+![JuanYing Shortcut tab showing shortcuts for scrolling, region, and window capture](image/shortcuts-en.png)
+
+### Settings
+
+![JuanYing Settings tab showing language and appearance options](image/settings-en.png)
+
 ## Build
 
 With MSVC Build Tools and the Windows SDK, run `build.cmd` and then `JuanYing.exe --test`.

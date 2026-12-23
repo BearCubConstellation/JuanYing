@@ -19,6 +19,20 @@
 
 仅支持垂直滚动。页面无法滚动时，直接保存首屏。
 
+## 界面截图
+
+### 主界面
+
+![卷影主界面，显示自动保存设置和保存路径预览](image/home-zh.png)
+
+### 快捷键
+
+![卷影快捷键页面，显示长截图、普通截屏和窗口截图的快捷键设置](image/shortcuts-zh.png)
+
+### 设置
+
+![卷影设置页面，显示语言和外观选项](image/settings-zh.png)
+
 ## 构建
 
 安装 MSVC Build Tools 和 Windows SDK，运行 `build.cmd`，再运行 `JuanYing.exe --test`。
