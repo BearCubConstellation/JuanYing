@@ -13,7 +13,7 @@ A lean Windows tool for region, scrolling, and window screenshots. The interface
 </p>
 
 <p align="center">
-  <a href="image/scrolling-capture.gif"><img src="image/scrolling-capture.gif" alt="Scrolling capture demo" width="50%"></a>
+  <a href="image/scrolling-capture.gif"><img src="image/scrolling-capture.gif" alt="Scrolling capture demo" width="65%"></a>
 </p>
 
 ## Capture

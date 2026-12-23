@@ -13,7 +13,7 @@
 </p>
 
 <p align="center">
-  <a href="image/scrolling-capture.gif"><img src="image/scrolling-capture.gif" alt="滚动长截图演示" width="50%"></a>
+  <a href="image/scrolling-capture.gif"><img src="image/scrolling-capture.gif" alt="滚动长截图演示" width="65%"></a>
 </p>
 
 ## 截图
