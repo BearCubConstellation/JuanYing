@@ -29,7 +29,7 @@ bool dragging, recording;
 POINT center;
 HWND target,scrollRoot;
 int probeIndex;
-bool settling;
+bool settling,rejectedFrame;
 ULONGLONG sent;
 int w,h;
 constexpr int maxTicks=30;
@@ -38,7 +38,7 @@ ULONGLONG changed;
 
 int nextTicks(int distance){
     if(confidence<800) return 1;
-    int targetPixels=h*65/100;
+    int targetPixels=h*55/100;
     return max(1,min(ceilingTicks,int(1LL*targetPixels*ticks/distance)));
 }
 
@@ -163,56 +163,128 @@ void appendFrame(int d){
     result.insert(result.end(),candidate.begin()+seam*w,candidate.end());
 }
 
-int displacement(const Frame& a,const Frame& b){
-    if(matches(a,b.data(),0)) return 0;
-    struct Edge { int index, y; };
+struct Edge { int index, y; };
+
+vector<Edge> alignmentEdges(const Frame& a,const Frame& b,int gap,int stride,int perBand){
     vector<Edge> edges;
-    int gap=max(1,w/180);
+    constexpr int bands=6;
+    int left=w/32,right=w-w/32-gap;
     for(int y=h/40;y<h-h/40;y+=max(1,h/360)){
-        int n=0;
-        for(int x=w/32;x+gap<w-w/16 && n<12;x+=gap){
+        for(int band=0;band<bands;++band){
+            int n=0;
+            int start=left+(right-left)*band/bands,end=left+(right-left)*(band+1)/bands;
+            for(int x=start;x<end && n<perBand;x+=stride){
+                int i=y*w+x;
+                DWORD l=b[i],r=b[i+gap];
+                if(abs(int(GetGValue(l))-GetGValue(r))+
+                   abs(int(GetRValue(l))-GetRValue(r))+
+                   abs(int(GetBValue(l))-GetBValue(r))<90) continue;
+                if(similar(a[i],l) && similar(a[i+gap],r)) continue;
+                edges.push_back({i,y});
+                ++n;
+            }
+        }
+    }
+    return edges;
+}
+
+int alignmentScore(const Frame& a,const Frame& b,const vector<Edge>& edges,int gap,int d){
+    int hits=0,total=0,rows=0,last=-1;
+    for(auto e:edges){
+        if(e.y+d>=h-h/40) break;
+        int i=e.index,j=i+d*w;
+        ++total;
+        if(!similar(a[j],b[i]) || !similar(a[j+gap],b[i+gap])) continue;
+        ++hits;
+        if(last!=e.y){++rows;last=e.y;}
+    }
+    return total>=24 && rows>=6?hits*1000/total:0;
+}
+
+int preferredAlignment(const Frame& a,const Frame& b,int first,int second){
+    int votes[2]{},rows[2]{},last[2]{-1,-1};
+    int overlap=h-h/40-max(first,second);
+    int stride=max(1,w/320);
+    for(int y=h/40;y<overlap;y+=max(1,h/480)){
+        for(int x=w/32+y%stride;x<w-w/32;x+=stride){
             int i=y*w+x;
-            DWORD l=b[i], r=b[i+gap];
-            if(abs(int(GetGValue(l))-GetGValue(r))+
-               abs(int(GetRValue(l))-GetRValue(r))+
-               abs(int(GetBValue(l))-GetBValue(r))<90) continue;
-            if(similar(a[i],l) && similar(a[i+gap],r)) continue;
-            edges.push_back({i,y});
-            ++n;
+            DWORD pixel=b[i];
+            if(similar(a[i],pixel)) continue;
+            bool agrees=similar(a[i+first*w],pixel);
+            if(agrees==similar(a[i+second*w],pixel)) continue;
+            int winner=agrees?0:1;
+            ++votes[winner];
+            if(last[winner]!=y){++rows[winner];last[winner]=y;}
         }
     }
-    int best=-1, high=0, second=0;
-    for(int d=1;d<=h*3/4;++d){
-        int hits=0,total=0,rows=0,last=-1;
-        for(auto e:edges){
-            if(e.y+d>=h-h/40) break;
-            int i=e.index,j=i+d*w;
-            ++total;
-            if(!similar(a[j],b[i]) || !similar(a[j+gap],b[i+gap])) continue;
-            ++hits;
-            if(last!=e.y){++rows;last=e.y;}
-        }
-        if(total<24 || rows<6) continue;
-        int score=hits*1000/total;
-        if(score>high){
-            second=high;
-            high=score;
-            best=d;
-        }else second=max(second,score);
+    int winner=votes[0]>=votes[1]?0:1;
+    if(votes[winner]<12 || rows[winner]<3 || votes[winner]<3*votes[1-winner]) return -1;
+    return winner==0?first:second;
+}
+
+struct Alignment {
+    int shift=-1,score=0,runnerUp=0;
+    void consider(int d,int value){
+        if(value>score){
+            runnerUp=score;
+            score=value;
+            shift=d;
+        }else runnerUp=max(runnerUp,value);
     }
-    confidence=high;
-    if(high<350 || high-second<45) return -1;
+};
+
+int displacement(const Frame& a,const Frame& b){
+    if(a==b) return 0;
+    bool stationary=matches(a,b.data(),0);
+    int gap=max(1,w/180);
+    auto edges=alignmentEdges(a,b,gap,gap,3);
+    if(edges.size()<24 && stationary) return 0;
+    int limit=h-max(24,h/10);
+    int normalLimit=h*3/4;
+    vector<int> scores(max(0,limit)+1);
+    Alignment best;
+    for(int d=1;d<=limit;++d){
+        scores[d]=alignmentScore(a,b,edges,gap,d);
+        best.consider(d,scores[d]);
+    }
+    if(best.score>=350 && (best.shift>normalLimit || best.score-best.runnerUp<45)){
+        auto detail=alignmentEdges(a,b,gap,max(1,gap/3),10);
+        Alignment verified;
+        int minimum=max(350,best.score-85);
+        for(int d=1;d<=limit;++d){
+            scores[d]=scores[d]>=minimum?alignmentScore(a,b,detail,gap,d):0;
+            verified.consider(d,scores[d]);
+        }
+        if(verified.score<800) return -1;
+        if(verified.score-verified.runnerUp<20){
+            vector<int> contenders;
+            for(int d=1;d<=limit;++d)
+                if(verified.score-scores[d]<20) contenders.push_back(d);
+            if(contenders.size()>16) return -1;
+            int winner=verified.shift;
+            for(int d:contenders)
+                if(d!=winner && preferredAlignment(a,b,winner,d)==d) winner=d;
+            for(int d:contenders)
+                if(d!=winner && preferredAlignment(a,b,winner,d)!=winner) return -1;
+            verified.shift=winner;
+            verified.score=scores[winner];
+        }
+        best=verified;
+        edges.swap(detail);
+    }
+    confidence=best.score;
+    if(best.score<350) return stationary?0:-1;
     int closest=h;
     for(auto e:edges){
-        if(e.y+best>=h-h/40) break;
-        int i=e.index,j=i+best*w;
-        int delta=abs(2*e.y-(h-best));
+        if(e.y+best.shift>=h-h/40) break;
+        int i=e.index,j=i+best.shift*w;
+        int delta=abs(2*e.y-(h-best.shift));
         if(delta<closest && similar(a[j],b[i]) && similar(a[j+gap],b[i+gap])){
             closest=delta;
             seam=e.y;
         }
     }
-    return best;
+    return best.shift;
 }
 #include <commctrl.h>
 #include <string>
@@ -498,7 +570,7 @@ void translateHome(){
     }
     SelectObject(dc,oldFont);
     ReleaseDC(home,dc);
-    SetDlgItemText(home,208,L"Version v1.1.1");
+    SetDlgItemText(home,208,L"Version v1.1.2");
     SetDlgItemText(home,209,tr(L"卷影 · Windows 原生滚动长截图工具",L"JuanYing · Native scrolling screenshots for Windows"));
     SetDlgItemText(home,206,tr(L"截图完成后显示通知",L"Notify after saving"));
     SendMessage(folderEdit,EM_SETCUEBANNER,TRUE,(LPARAM)tr(L"留空则每次另存为",L"Blank for Save As"));
@@ -907,6 +979,7 @@ void scrollBy(int amount){
     }
     sent=GetTickCount64();
     changed=sent;
+    rejectedFrame=false;
     if(!SetTimer(home,1,16,nullptr)) finish(true);
 }
 
@@ -920,14 +993,19 @@ void sample(bool last){
         return;
     }
     ULONGLONG now=GetTickCount64(), elapsed=now-sent;
-    if(!matches(candidate,pixels,0)) changed=now;
-    copy_n(pixels,w*h,candidate.begin());
+    bool stillRejected=rejectedFrame && equal(candidate.begin(),candidate.end(),pixels);
+    if(!stillRejected){
+        rejectedFrame=false;
+        if(!matches(candidate,pixels,0)) changed=now;
+        copy_n(pixels,w*h,candidate.begin());
+    }
     if(!last && now-changed<44){
         if(elapsed>=4000) finish(true,tr(L"页面持续变化，已停止滚动。将保存已拼接的部分。",L"The screen kept changing. Only the stitched portion will be saved."));
         return;
     }
-    int d=displacement(previous,candidate);
+    int d=stillRejected?-1:displacement(previous,candidate);
     if(d<0){
+        rejectedFrame=true;
         if(!last && ticks>1 && backoffs<2 && elapsed>=380){
             scrollBy(reduceStep());
             return;
@@ -969,7 +1047,10 @@ void sample(bool last){
 
 void start(){
     target=WindowFromPoint(center);
-    scrollRoot=GetAncestor(target,GA_ROOT);
+    if(!target || !scrollRoot || GetAncestor(target,GA_ROOT)!=scrollRoot){
+        finish(false,tr(L"选中的滚动窗口已变化，请重新框选。",L"The selected scrolling window changed. Select the region again."));
+        return;
+    }
     probeIndex=0;
     bool f8=RegisterHotKey(home,1,MOD_NOREPEAT,VK_F8)!=FALSE;
     bool esc=RegisterHotKey(home,2,MOD_NOREPEAT,VK_ESCAPE)!=FALSE;
@@ -978,15 +1059,26 @@ void start(){
         finish(false,tr(L"无法创建托盘图标且快捷键不足，请退出其他卷影实例后重试。",L"Tray and shortcuts unavailable. Close other instances and retry."));
         return;
     }
-    if(!createCaptureBuffer() || !readScreen()){
+    if(!createCaptureBuffer()){
+        finish(false,tr(L"无法捕获屏幕。",L"Screen capture failed."));
+        return;
+    }
+    recording=true;
+    updateTray();
+    if(esc) guardMouse();
+    movingPointer=true;
+    BOOL moved=SetCursorPos(center.x,center.y);
+    movingPointer=false;
+    if(!moved){
+        finish(false,tr(L"无法定位滚动区域。",L"Could not position the pointer in the scrolling region."));
+        return;
+    }
+    if(!readScreen()){
         finish(false,tr(L"无法捕获屏幕。",L"Screen capture failed."));
         return;
     }
     previous.assign(pixels,pixels+w*h);
     candidate=result=previous;
-    recording=true;
-    updateTray();
-    if(esc) guardMouse();
     SetWindowText(home,tr(L"卷影 · 录制中",L"JuanYing - Capturing"));
     ticks=1;
     backoffs=0;
@@ -1266,8 +1358,9 @@ LRESULT CALLBACK selectProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
             if(w<64 || h<100 || (long long)w*h>20000000)
                 finish(false,tr(L"选区至少为 64 × 100，最多 2000 万像素。",L"Select at least 64 by 100 pixels and no more than 20 million pixels."));
             else {
-                SetCursorPos(center.x,center.y);
-                SetTimer(home,2,250,nullptr);
+                HWND selected=WindowFromPoint(center);
+                scrollRoot=selected?GetAncestor(selected,GA_ROOT):nullptr;
+                if(!SetTimer(home,2,250,nullptr)) start();
             }
         }
         return 0;
@@ -1938,11 +2031,11 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,LPWSTR args,int){
         Frame page(w*7037);
         unsigned state=1;
         for(auto& v:page) v=(state=state*1664525+1013904223);
-        for(int unit:{80,110}){
+        for(int unit:{80,180}){
             ceilingTicks=maxTicks;
             ticks=1;
             backoffs=0;
-            int count=0;
+            int recoveries=0;
             previous.assign(page.begin(),page.begin()+w*h);
             result=previous;
             for(int y=0;y<6037;){
@@ -1953,17 +2046,17 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,LPWSTR args,int){
                     step+=reduceStep()*unit;
                     candidate.assign(page.begin()+(y+step)*w,page.begin()+(y+step+h)*w);
                     d=displacement(previous,candidate);
+                    ++recoveries;
                 }
                 if(d!=step || d<=0) return 2;
                 y+=d;
                 appendFrame(d);
                 previous=candidate;
                 ticks=nextTicks(d);
-                ++count;
             }
             finishSidebars();
             if(result!=page) return 3;
-            if(unit==80 ? count!=11 : backoffs!=1) return 4;
+            if(unit==80 ? recoveries!=0 : recoveries==0) return 4;
         }
         ceilingTicks=maxTicks;
         confidence=700;
@@ -1971,7 +2064,8 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,LPWSTR args,int){
         h=1600;
         confidence=950;
         ticks=1;
-        if(nextTicks(60)!=17 || nextTicks(10)!=30) return 6;
+        if(nextTicks(60)!=14 || nextTicks(10)!=30) return 6;
+        ticks=17;
         ticks=17;
         if(reduceStep()!=-9 || ticks!=8 || nextTicks(480)!=8) return 7;
         if(reduceStep()!=-4 || ticks!=4 || nextTicks(600)!=4) return 8;
@@ -2013,10 +2107,51 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,LPWSTR args,int){
             }
         }
         Frame a(data.begin(),data.begin()+w*h);
-        for(int d:{0,1,73,300,350}){
+        for(int d:{0,1,73,300,350,365}){
             Frame b(data.begin()+w*d,data.begin()+w*(d+h));
-            if(displacement(a,b)!=(d>300?-1:d)) return 1;
+            if(displacement(a,b)!=(d>360?-1:d)) return 1;
         }
+        auto withBars=[&](int offset){
+            Frame screen(data.begin()+offset*w,data.begin()+(offset+h)*w);
+            fill_n(screen.begin(),36*w,0xdddddd);
+            fill_n(screen.end()-40*w,40*w,0x202020);
+            return screen;
+        };
+        previous=result=withBars(0);
+        for(int offset:{175,350}){
+            candidate=withBars(offset);
+            int d=displacement(previous,candidate);
+            if(d!=175) return 32;
+            appendFrame(d);
+            previous=candidate;
+        }
+        finishSidebars();
+        Frame stitched(data.begin(),data.begin()+(h+350)*w);
+        fill_n(stitched.begin(),36*w,0xdddddd);
+        fill_n(stitched.end()-40*w,40*w,0x202020);
+        if(result!=stitched) return 33;
+
+        w=720; h=440;
+        Frame list(w*850,0x101318);
+        for(int row=0;row<17;++row){
+            for(int y=row*50+12;y<row*50+27;++y){
+                for(int x=20;x<300;++x)
+                    if(x%13<6 && (y-row*50)%7<4) list[y*w+x]=0x5aa2ff;
+                for(int x=470;x<690;++x){
+                    unsigned value=unsigned((x/5+11*y+43*row)*2654435761u);
+                    if(value>>30) list[y*w+x]=0xd0d6df;
+                }
+            }
+        }
+        Frame listStart(list.begin(),list.begin()+w*h);
+        for(int d:{67,125,353}){
+            Frame scrolled(list.begin()+d*w,list.begin()+(d+h)*w);
+            if(displacement(listStart,scrolled)!=d) return 30;
+        }
+        for(int y=0;y<850;++y) fill_n(list.begin()+y*w+470,220,0x101318);
+        listStart.assign(list.begin(),list.begin()+w*h);
+        Frame repeated(list.begin()+67*w,list.begin()+(67+h)*w);
+        if(displacement(listStart,repeated)!=-1) return 31;
         return 0;
     }
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
