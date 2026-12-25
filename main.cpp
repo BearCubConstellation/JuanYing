@@ -34,11 +34,20 @@ ULONGLONG sent;
 int w,h;
 constexpr int maxTicks=30;
 int ticks, ceilingTicks, confidence, backoffs;
+int lastScrollRate,steadyScrollSteps;
+bool directAlignment;
 ULONGLONG changed;
 
 int nextTicks(int distance){
+    int rate=max(1,(distance+ticks/2)/ticks);
+    if(directAlignment && distance<=h*2/3){
+        if(lastScrollRate && abs(rate-lastScrollRate)*100<=lastScrollRate*12)
+            steadyScrollSteps=min(2,steadyScrollSteps+1);
+        else steadyScrollSteps=0;
+        lastScrollRate=rate;
+    }else lastScrollRate=steadyScrollSteps=0;
     if(confidence<800) return 1;
-    int targetPixels=h*55/100;
+    int targetPixels=h*(55+5*steadyScrollSteps)/100;
     return max(1,min(ceilingTicks,int(1LL*targetPixels*ticks/distance)));
 }
 
@@ -46,6 +55,7 @@ int reduceStep(){
     int old=ticks;
     ticks=max(1,ticks/2);
     ceilingTicks=ticks;
+    lastScrollRate=steadyScrollSteps=0;
     ++backoffs;
     return ticks-old;
 }
@@ -188,17 +198,18 @@ vector<Edge> alignmentEdges(const Frame& a,const Frame& b,int gap,int stride,int
     return edges;
 }
 
-int alignmentScore(const Frame& a,const Frame& b,const vector<Edge>& edges,int gap,int d){
-    int hits=0,total=0,rows=0,last=-1;
-    for(auto e:edges){
-        if(e.y+d>=h-h/40) break;
+int alignmentScore(const Frame& a,const Frame& b,const vector<Edge>& edges,int count,int gap,int d,int minimum){
+    if(count<24) return 0;
+    int misses=0,rows=0,last=-1;
+    int allowedMisses=count*(1000-minimum)/1000;
+    for(int k=0;k<count;++k){
+        auto e=edges[k];
         int i=e.index,j=i+d*w;
-        ++total;
-        if(!similar(a[j],b[i]) || !similar(a[j+gap],b[i+gap])) continue;
-        ++hits;
-        if(last!=e.y){++rows;last=e.y;}
+        if(!similar(a[j],b[i]) || !similar(a[j+gap],b[i+gap])){
+            if(++misses>allowedMisses) return 0;
+        }else if(last!=e.y){++rows;last=e.y;}
     }
-    return total>=24 && rows>=6?hits*1000/total:0;
+    return rows>=6?(count-misses)*1000/count:0;
 }
 
 int preferredAlignment(const Frame& a,const Frame& b,int first,int second){
@@ -234,6 +245,7 @@ struct Alignment {
 };
 
 int displacement(const Frame& a,const Frame& b){
+    directAlignment=false;
     if(a==b) return 0;
     bool stationary=matches(a,b.data(),0);
     int gap=max(1,w/180);
@@ -243,8 +255,11 @@ int displacement(const Frame& a,const Frame& b){
     int normalLimit=h*3/4;
     vector<int> scores(max(0,limit)+1);
     Alignment best;
+    int count=int(edges.size());
     for(int d=1;d<=limit;++d){
-        scores[d]=alignmentScore(a,b,edges,gap,d);
+        while(count && edges[count-1].y+d>=h-h/40) --count;
+        if(count<24) break;
+        scores[d]=alignmentScore(a,b,edges,count,gap,d,max(260,best.score-90));
         best.consider(d,scores[d]);
     }
     if(best.score>=350 && (best.shift>normalLimit || best.score-best.runnerUp<45)){
@@ -252,7 +267,12 @@ int displacement(const Frame& a,const Frame& b){
         Alignment verified;
         int minimum=max(350,best.score-85);
         for(int d=1;d<=limit;++d){
-            scores[d]=scores[d]>=minimum?alignmentScore(a,b,detail,gap,d):0;
+            if(scores[d]<minimum){
+                scores[d]=0;
+                continue;
+            }
+            auto end=lower_bound(detail.begin(),detail.end(),h-h/40-d,[](Edge edge,int y){return edge.y<y;});
+            scores[d]=alignmentScore(a,b,detail,int(end-detail.begin()),gap,d,780);
             verified.consider(d,scores[d]);
         }
         if(verified.score<800) return -1;
@@ -271,7 +291,7 @@ int displacement(const Frame& a,const Frame& b){
         }
         best=verified;
         edges.swap(detail);
-    }
+    }else directAlignment=best.score>=900 && best.score-best.runnerUp>=90;
     confidence=best.score;
     if(best.score<350) return stationary?0:-1;
     int closest=h;
@@ -570,7 +590,7 @@ void translateHome(){
     }
     SelectObject(dc,oldFont);
     ReleaseDC(home,dc);
-    SetDlgItemText(home,208,L"Version v1.1.2");
+    SetDlgItemText(home,208,L"Version v1.1.3");
     SetDlgItemText(home,209,tr(L"卷影 · Windows 原生滚动长截图工具",L"JuanYing · Native scrolling screenshots for Windows"));
     SetDlgItemText(home,206,tr(L"截图完成后显示通知",L"Notify after saving"));
     SendMessage(folderEdit,EM_SETCUEBANNER,TRUE,(LPARAM)tr(L"留空则每次另存为",L"Blank for Save As"));
@@ -1083,6 +1103,7 @@ void start(){
     ticks=1;
     backoffs=0;
     ceilingTicks=maxTicks;
+    lastScrollRate=steadyScrollSteps=0;
     scrollBy(ticks);
 }
 
@@ -2035,6 +2056,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,LPWSTR args,int){
             ceilingTicks=maxTicks;
             ticks=1;
             backoffs=0;
+            lastScrollRate=steadyScrollSteps=0;
             int recoveries=0;
             previous.assign(page.begin(),page.begin()+w*h);
             result=previous;
@@ -2059,6 +2081,8 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,LPWSTR args,int){
             if(unit==80 ? recoveries!=0 : recoveries==0) return 4;
         }
         ceilingTicks=maxTicks;
+        lastScrollRate=steadyScrollSteps=0;
+        directAlignment=false;
         confidence=700;
         if(nextTicks(80)!=1) return 5;
         h=1600;
@@ -2069,6 +2093,20 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,LPWSTR args,int){
         ticks=17;
         if(reduceStep()!=-9 || ticks!=8 || nextTicks(480)!=8) return 7;
         if(reduceStep()!=-4 || ticks!=4 || nextTicks(600)!=4) return 8;
+        h=1000;
+        ticks=1;
+        ceilingTicks=maxTicks;
+        confidence=1000;
+        directAlignment=true;
+        if(nextTicks(50)!=11) return 34;
+        ticks=11;
+        if(nextTicks(550)!=12) return 35;
+        ticks=12;
+        if(nextTicks(600)!=13) return 36;
+        ticks=13;
+        if(nextTicks(559)!=12 || steadyScrollSteps) return 37;
+        directAlignment=false;
+        if(nextTicks(650)!=11 || lastScrollRate) return 38;
         w=320; h=400;
         Frame data(w*h*2);
         unsigned seed=1;
