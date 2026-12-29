@@ -18,6 +18,7 @@ constexpr COLORREF bg=RGB(21,27,32), ink=RGB(240,246,247);
 #include <gdiplus.h>
 #include <vector>
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 using namespace std;
 using Frame = vector<DWORD>;
@@ -25,7 +26,7 @@ NOTIFYICONDATA tray{};
 HWND home, overlay;
 RECT area;
 POINT anchor;
-bool dragging, recording;
+bool recording;
 POINT center;
 HWND target,scrollRoot;
 int probeIndex;
@@ -342,6 +343,7 @@ void returnToTray(){
 
 HWND folderEdit,formatBox,shortcutStatus;
 constexpr int dateFolderCheck=34, dateFolderBox=35, savePreviewEdit=44;
+constexpr int shortcutToggle=45, dragSelectionRadio=212, clickSelectionRadio=213;
 constexpr int appearanceLabel=204, appearanceBox=205;
 constexpr UINT datePreviewTimer=9;
 enum class Appearance { system,light,dark };
@@ -355,7 +357,7 @@ constexpr LPCWSTR dateGroupingLabels[][2]={
 };
 bool dateFoldersEnabled;
 DateGrouping dateGrouping=DateGrouping::day;
-bool singleShot;
+bool singleShot,editShot,clickSelection,shortcutsEnabled;
 constexpr wchar_t prefs[]=L"Software\\JuanYing";
 struct Format { LPCWSTR title,ext,filter; DWORD codec; };
 const Format formats[]={
@@ -365,14 +367,30 @@ const Format formats[]={
     {L"TIFF",L"tif",L"TIFF (*.tif)\0*.tif\0",0x557cf405}
 };
 
-DWORD setting(LPCWSTR name){
+DWORD setting(LPCWSTR name,DWORD fallback=0){
     DWORD value=0,size=sizeof(value);
-    RegGetValue(HKEY_CURRENT_USER,prefs,name,RRF_RT_REG_DWORD,nullptr,&value,&size);
-    return value;
+    return RegGetValue(HKEY_CURRENT_USER,prefs,name,RRF_RT_REG_DWORD,nullptr,&value,&size)==ERROR_SUCCESS?value:fallback;
 }
 
 void remember(LPCWSTR name,DWORD value){
     RegSetKeyValue(HKEY_CURRENT_USER,prefs,name,REG_DWORD,&value,sizeof(value));
+}
+
+bool defaultCaptureSettings;
+
+void loadCapturePreferences(){
+    defaultCaptureSettings=setting(L"DefaultCaptureSettings")!=0;
+    HKEY key;
+    LSTATUS status=RegOpenKeyEx(HKEY_CURRENT_USER,prefs,0,KEY_QUERY_VALUE,&key);
+    if(status==ERROR_SUCCESS) RegCloseKey(key);
+    else if(status==ERROR_FILE_NOT_FOUND || status==ERROR_PATH_NOT_FOUND){
+        defaultCaptureSettings=true;
+        remember(L"DefaultCaptureSettings",1);
+    }
+    autoCopy=!setting(L"DisableCopy");
+    notifySaved=!setting(L"DisableNotifications",defaultCaptureSettings);
+    clickSelection=setting(L"ClickSelection",defaultCaptureSettings)!=0;
+    shortcutsEnabled=!setting(L"DisableShortcuts",defaultCaptureSettings);
 }
 
 const Format& selectedFormat(){
@@ -471,53 +489,344 @@ void chooseFolder(){
 constexpr wchar_t keyChars[]=L"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
 struct Shortcut {
     int command, label;
-    LPCWSTR key, modifiers, conflictZh, conflictEn;
+    LPCWSTR key, modifiers, pair, conflictZh, conflictEn;
+    WORD defaultKey;
 };
 constexpr Shortcut shortcuts[]={
-    {10,38,L"Key",L"Modifiers",L"长截图快捷键被占用",L"Scrolling shortcut in use"},
-    {17,39,L"SingleKey",L"SingleModifiers",L"普通截图快捷键被占用",L"Screenshot shortcut in use"},
-    {18,36,L"WindowKey",L"WindowModifiers",L"窗口截图快捷键被占用",L"Window capture shortcut in use"}
+    {10,38,L"Key",L"Modifiers",L"ScrollPair",L"长截图快捷键被占用",L"Scrolling shortcut in use",'E'},
+    {17,39,L"SingleKey",L"SingleModifiers",L"SinglePair",L"普通截图快捷键被占用",L"Screenshot shortcut in use",'Q'},
+    {19,46,L"EditKey",L"EditModifiers",L"EditPair",L"普通截图（编辑）快捷键被占用",L"Screenshot (Edit) shortcut in use",0},
+    {18,36,L"WindowKey",L"WindowModifiers",L"WindowPair",L"窗口截图快捷键被占用",L"Window capture shortcut in use",'W'},
+    {20,47,L"WindowEditKey",L"WindowEditModifiers",L"WindowEditPair",L"窗口截图（编辑）快捷键被占用",L"Window capture (Edit) shortcut in use",0}
 };
 constexpr int firstShortcut=4, shortcutCount=_countof(shortcuts);
-constexpr int firstShortcutControl=100, controlsPerShortcut=4;
+constexpr int firstShortcutControl=100, controlsPerShortcut=2;
 constexpr int endShortcutControls=firstShortcutControl+controlsPerShortcut*shortcutCount;
+constexpr UINT shortcutPressed=WM_APP+4;
+constexpr int maxShortcutKeys=4;
+constexpr WORD keypadEnter=0x100|VK_RETURN, shortcutKeyLimit=0x200;
+struct ShortcutChord {
+    WORD keys[maxShortcutKeys]{};
+    int count=0;
+};
+int shortcutRecording=-1;
+ShortcutChord recordingChord,shortcutChords[shortcutCount];
+unsigned recordingHeld;
+bool recordingReleasing;
+struct HeldShortcutKeys {
+    WORD keys[shortcutKeyLimit]{};
+    int count=0;
+};
+HeldShortcutKeys heldKeys;
+bool rawShortcuts,watchedKeys[shortcutKeyLimit],blockedShortcuts[shortcutCount];
+WORD legacyKeys[shortcutCount];
 
 constexpr int shortcutControl(int row){
     return firstShortcutControl+controlsPerShortcut*row;
 }
 
-int shortcutKey(int index){
-    if(index>=1 && index<=12) return VK_F1+index-1;
+constexpr int shortcutRowY(int row){return 85+row*24;}
+
+WORD legacyShortcutKey(int index){
+    if(index>=1 && index<=12) return WORD(VK_F1+index-1);
     if(index>=13 && index<12+int(_countof(keyChars))) return keyChars[index-13];
     return 0;
+}
+
+WORD shortcutKey(UINT key,UINT scan,bool extended){
+    if(!extended){
+        constexpr BYTE keypadByScan[]={VK_NUMPAD7,VK_NUMPAD8,VK_NUMPAD9,0,VK_NUMPAD4,VK_NUMPAD5,VK_NUMPAD6,0,
+            VK_NUMPAD1,VK_NUMPAD2,VK_NUMPAD3,VK_NUMPAD0,VK_DECIMAL};
+        if(scan>=0x47 && scan<=0x53 && keypadByScan[scan-0x47]) return keypadByScan[scan-0x47];
+    }
+    switch(key){
+    case VK_SHIFT: return scan==0x36?VK_RSHIFT:VK_LSHIFT;
+    case VK_CONTROL: return extended?VK_RCONTROL:VK_LCONTROL;
+    case VK_MENU: return extended?VK_RMENU:VK_LMENU;
+    case VK_RETURN: return extended?keypadEnter:VK_RETURN;
+    case VK_PACKET: return 0;
+    default: return key>0 && key<0xff?WORD(key):0;
+    }
+}
+
+ULONGLONG packShortcut(const ShortcutChord& chord){
+    ULONGLONG value=0;
+    for(int i=0;i<chord.count;++i) value|=ULONGLONG(chord.keys[i])<<(16*i);
+    return value;
+}
+
+ShortcutChord unpackShortcut(ULONGLONG value){
+    ShortcutChord chord;
+    while(value && chord.count<maxShortcutKeys){
+        WORD key=WORD(value);
+        if(!key || key>=shortcutKeyLimit || find(chord.keys,chord.keys+chord.count,key)!=chord.keys+chord.count)
+            return {};
+        chord.keys[chord.count++]=key;
+        value>>=16;
+    }
+    return chord.count>=2?chord:ShortcutChord{};
+}
+
+WORD genericModifier(WORD key){
+    switch(key){
+    case VK_LCONTROL: case VK_RCONTROL: return VK_CONTROL;
+    case VK_LMENU: case VK_RMENU: return VK_MENU;
+    case VK_LSHIFT: case VK_RSHIFT: return VK_SHIFT;
+    case VK_LWIN: case VK_RWIN: return VK_LWIN;
+    default: return key;
+    }
+}
+
+bool matchesShortcutKey(WORD required,WORD actual){
+    if(required==VK_CONTROL || required==VK_MENU || required==VK_SHIFT)
+        return genericModifier(actual)==required;
+    return actual==required;
+}
+
+bool shortcutPrefix(const ShortcutChord& prefix,const ShortcutChord& chord){
+    if(!prefix.count || prefix.count>chord.count) return false;
+    for(int i=0;i<prefix.count;++i)
+        if(!matchesShortcutKey(prefix.keys[i],chord.keys[i]) && !matchesShortcutKey(chord.keys[i],prefix.keys[i]))
+            return false;
+    return true;
+}
+
+bool usesNativeShortcutKey(const ShortcutChord& chord,WORD key){
+    return key && find(chord.keys,chord.keys+chord.count,key)!=chord.keys+chord.count;
+}
+
+ShortcutChord configuredShortcut(int row){
+    if(shortcutChords[row].count || !legacyKeys[row]) return shortcutChords[row];
+    return {{legacyKeys[row]},1};
+}
+
+int legacyKeyOrder(WORD key){
+    switch(genericModifier(key)){
+    case VK_CONTROL: return 0;
+    case VK_MENU: return 1;
+    case VK_SHIFT: return 2;
+    case VK_LWIN: return 3;
+    default: return 4;
+    }
+}
+
+ShortcutChord readShortcut(const Shortcut& shortcut,WORD& legacyKey){
+    legacyKey=0;
+    ULONGLONG value=0;
+    DWORD size=sizeof(value);
+    if(RegGetValue(HKEY_CURRENT_USER,prefs,shortcut.pair,RRF_RT_REG_QWORD,nullptr,&value,&size)==ERROR_SUCCESS)
+        return unpackShortcut(value);
+    DWORD oldPair=setting(shortcut.pair);
+    if(oldPair){
+        auto chord=unpackShortcut(oldPair);
+        if(chord.count==2 && legacyKeyOrder(chord.keys[0])>legacyKeyOrder(chord.keys[1]))
+            swap(chord.keys[0],chord.keys[1]);
+        return chord;
+    }
+    DWORD oldKey=setting(shortcut.key,MAXDWORD);
+    if(oldKey==MAXDWORD && defaultCaptureSettings && shortcut.defaultKey)
+        return {{VK_MENU,shortcut.defaultKey},2};
+    WORD key=oldKey!=MAXDWORD?legacyShortcutKey(int(oldKey)):0;
+    DWORD mods=key?setting(shortcut.modifiers)&(MOD_CONTROL|MOD_ALT|MOD_SHIFT):0;
+    if(!mods){
+        legacyKey=key;
+        return {};
+    }
+    ShortcutChord chord;
+    if(mods&MOD_CONTROL) chord.keys[chord.count++]=VK_CONTROL;
+    if(mods&MOD_ALT) chord.keys[chord.count++]=VK_MENU;
+    if(mods&MOD_SHIFT) chord.keys[chord.count++]=VK_SHIFT;
+    chord.keys[chord.count++]=key;
+    return chord;
+}
+
+void writeShortcut(int row,const ShortcutChord& chord){
+    ULONGLONG value=packShortcut(chord);
+    RegSetKeyValue(HKEY_CURRENT_USER,prefs,shortcuts[row].pair,REG_QWORD,&value,sizeof(value));
+}
+
+bool updateHeldKey(HeldShortcutKeys& held,WORD key,bool down){
+    if(!key || key>=shortcutKeyLimit) return false;
+    WORD* end=held.keys+held.count;
+    WORD* position=find(held.keys,end,key);
+    if(position!=end){
+        if(!down){
+            move(position+1,end,position);
+            --held.count;
+        }
+        return false;
+    }
+    if(!down) return false;
+    held.keys[held.count++]=key;
+    return true;
+}
+
+bool completesShortcut(const ShortcutChord& chord,const HeldShortcutKeys& held){
+    return chord.count && chord.count==held.count &&
+        equal(chord.keys,chord.keys+chord.count,held.keys,matchesShortcutKey);
+}
+
+wstring shortcutKeyLabel(WORD key){
+    switch(key){
+    case VK_CONTROL: case VK_LCONTROL: return L"Ctrl";
+    case VK_RCONTROL: return tr(L"右 Ctrl",L"Right Ctrl");
+    case VK_SHIFT: case VK_LSHIFT: return L"Shift";
+    case VK_RSHIFT: return tr(L"右 Shift",L"Right Shift");
+    case VK_MENU: case VK_LMENU: return L"Alt";
+    case VK_RMENU: return tr(L"右 Alt",L"Right Alt");
+    case VK_LWIN: return L"Win";
+    case VK_RWIN: return tr(L"右 Win",L"Right Win");
+    case keypadEnter: return tr(L"数字键盘 Enter",L"Numpad Enter");
+    }
+    if((key>=L'A' && key<=L'Z') || (key>=L'0' && key<=L'9')) return wstring(1,wchar_t(key));
+    if(key>=VK_F1 && key<=VK_F24) return L"F"+to_wstring(key-VK_F1+1);
+    UINT scan=MapVirtualKeyW(key,MAPVK_VK_TO_VSC_EX);
+    wchar_t title[32]{};
+    if(scan && GetKeyNameTextW(LONG(((scan&0xff)<<16)|((scan&0xff00)?0x1000000:0)),title,_countof(title)))
+        return title;
+    swprintf_s(title,L"VK %02X",unsigned(key));
+    return title;
+}
+
+wstring shortcutLabel(const ShortcutChord& chord){
+    wstring title;
+    for(int i=0;i<chord.count;++i){
+        if(i) title+=L" + ";
+        title+=shortcutKeyLabel(chord.keys[i]);
+    }
+    return title;
+}
+
+void showShortcutBinding(int row){
+    ShortcutChord assigned=configuredShortcut(row);
+    wstring title;
+    if(shortcutRecording!=row) title=assigned.count?shortcutLabel(assigned):tr(L"未设置",L"Not set");
+    SetDlgItemText(home,shortcutControl(row),title.c_str());
+    EnableWindow(GetDlgItem(home,shortcutControl(row)+1),assigned.count!=0);
+}
+
+void bindShortcuts();
+
+void cancelShortcutRecording(bool rebind=true){
+    if(shortcutRecording<0) return;
+    int row=shortcutRecording;
+    shortcutRecording=-1;
+    recordingChord={};
+    recordingHeld=0;
+    recordingReleasing=false;
+    if(rebind) bindShortcuts();
+    else showShortcutBinding(row);
 }
 
 void unbindShortcuts(){
     for(int row=0;row<shortcutCount;++row) UnregisterHotKey(home,firstShortcut+row);
 }
 
-void bindShortcuts(bool persist=false){
+bool syncShortcutInput(bool enable){
+    if(rawShortcuts==enable) return true;
+    DWORD flags=enable?RIDEV_INPUTSINK|RIDEV_DEVNOTIFY:RIDEV_REMOVE;
+    RAWINPUTDEVICE keyboard{1,6,flags,enable?home:nullptr};
+    if(!RegisterRawInputDevices(&keyboard,1,sizeof(keyboard))) return false;
+    rawShortcuts=enable;
+    heldKeys.count=0;
+    return true;
+}
+
+void bindShortcuts(){
     unbindShortcuts();
+    fill_n(watchedKeys,shortcutKeyLimit,false);
+    fill_n(blockedShortcuts,shortcutCount,false);
+    heldKeys.count=0;
+    bool watch=false;
     LPCWSTR message=L"";
+    for(int row=0;row<shortcutCount;++row)
+        shortcutChords[row]=readShortcut(shortcuts[row],legacyKeys[row]);
     for(int row=0;row<shortcutCount;++row){
         const auto& shortcut=shortcuts[row];
-        int id=shortcutControl(row);
-        HWND box=GetDlgItem(home,id);
-        int index=box?int(SendMessage(box,CB_GETCURSEL,0,0)):int(setting(shortcut.key));
-        int key=shortcutKey(index);
-        DWORD mods=box?((IsDlgButtonChecked(home,id+1)?MOD_CONTROL:0)|
-            (IsDlgButtonChecked(home,id+2)?MOD_ALT:0)|(IsDlgButtonChecked(home,id+3)?MOD_SHIFT:0)):
-            setting(shortcut.modifiers)&(MOD_CONTROL|MOD_ALT|MOD_SHIFT);
-        if(key>0 && key<VK_F1 && !(mods&(MOD_CONTROL|MOD_ALT)))
-            message=tr(L"字母或数字请搭配 Ctrl 或 Alt",L"Add Ctrl or Alt to this key");
-        else if(key>0 && !RegisterHotKey(home,firstShortcut+row,mods|MOD_NOREPEAT,key))
+        const auto& chord=shortcutChords[row];
+        for(int i=0;i<shortcutCount;++i){
+            if(i==row || !chord.count) continue;
+            const auto& other=shortcutChords[i];
+            if(usesNativeShortcutKey(chord,legacyKeys[i]) ||
+               (shortcutPrefix(chord,other) && (chord.count<other.count || i<row))){
+                blockedShortcuts[row]=true;
+                message=tr(L"有快捷键顺序冲突，请重新绑定。",L"Rebind conflicting shortcut sequences.");
+                break;
+            }
+        }
+        WORD key=legacyKeys[row];
+        if(shortcutsEnabled && shortcutRecording<0 && key && !RegisterHotKey(home,firstShortcut+row,MOD_NOREPEAT,key))
             message=tr(shortcut.conflictZh,shortcut.conflictEn);
-        else if(persist){
-            remember(shortcut.key,index);
-            remember(shortcut.modifiers,mods);
+        if(shortcutsEnabled && !blockedShortcuts[row]){
+            for(int i=0;i<chord.count;++i){
+                WORD watched=chord.keys[i];
+                if(watched==VK_MENU) watchedKeys[VK_LMENU]=watchedKeys[VK_RMENU]=true;
+                else if(watched==VK_CONTROL) watchedKeys[VK_LCONTROL]=watchedKeys[VK_RCONTROL]=true;
+                else if(watched==VK_SHIFT) watchedKeys[VK_LSHIFT]=watchedKeys[VK_RSHIFT]=true;
+                else watchedKeys[watched]=true;
+                watch=true;
+            }
+        }
+        showShortcutBinding(row);
+    }
+    if(!syncShortcutInput(watch))
+        message=tr(L"无法更新全局截图快捷键。",L"Could not update capture shortcuts.");
+    if(shortcutStatus) SetWindowText(shortcutStatus,message);
+}
+
+void recordShortcutKey(WORD key,bool down,bool repeat){
+    if(!key || repeat) return;
+    int row=shortcutRecording;
+    int index=int(find(recordingChord.keys,recordingChord.keys+recordingChord.count,key)-recordingChord.keys);
+    if(down){
+        if(index==recordingChord.count){
+            if(recordingReleasing || index==maxShortcutKeys) return;
+            recordingChord.keys[recordingChord.count++]=key;
+        }
+        recordingHeld|=1u<<index;
+        return;
+    }
+    if(index==recordingChord.count) return;
+    recordingReleasing=true;
+    recordingHeld&=~(1u<<index);
+    if(recordingHeld) return;
+    ShortcutChord chord=recordingChord;
+    if(chord.count<2){
+        recordingChord={};
+        recordingReleasing=false;
+        return;
+    }
+    cancelShortcutRecording(false);
+    for(int i=0;i<shortcutCount;++i){
+        if(i==row) continue;
+        ShortcutChord other=configuredShortcut(i);
+        if(usesNativeShortcutKey(chord,legacyKeys[i]) || shortcutPrefix(chord,other) || shortcutPrefix(other,chord)){
+            bindShortcuts();
+            SetWindowText(shortcutStatus,tr(L"与其他截图快捷键冲突。",L"Conflicts with another shortcut."));
+            return;
         }
     }
-    if(shortcutStatus) SetWindowText(shortcutStatus,message);
+    writeShortcut(row,chord);
+    bindShortcuts();
+}
+
+void handleShortcutInput(HRAWINPUT handle){
+    RAWINPUT input{};
+    UINT size=sizeof(input);
+    UINT read=GetRawInputData(handle,RID_INPUT,&input,&size,sizeof(input.header));
+    if(read==UINT(-1) || read<sizeof(RAWINPUTHEADER)+sizeof(RAWKEYBOARD) ||
+       input.header.dwType!=RIM_TYPEKEYBOARD) return;
+    const auto& keyboard=input.data.keyboard;
+    WORD key=shortcutKey(keyboard.VKey,keyboard.MakeCode,(keyboard.Flags&RI_KEY_E0)!=0);
+    bool modifier=legacyKeyOrder(key)<4;
+    if((!watchedKeys[key] && !modifier) || !updateHeldKey(heldKeys,key,(keyboard.Flags&RI_KEY_BREAK)==0) ||
+       !shortcutsEnabled || busy || shortcutRecording>=0 || !IsWindowEnabled(home)) return;
+    for(int i=0;i<shortcutCount;++i){
+        if(!blockedShortcuts[i] && completesShortcut(shortcutChords[i],heldKeys)){
+            PostMessage(home,shortcutPressed,i,0);
+            return;
+        }
+    }
 }
 
 constexpr LPCWSTR runKey=L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
@@ -565,8 +874,13 @@ void translateHome(){
     SetDlgItemText(home,51,tr(L"快捷键",L"Shortcut"));
     SetDlgItemText(home,52,tr(L"设置（Setting）",L"Settings"));
     SetDlgItemText(home,38,tr(L"长截图",L"Scrolling"));
-    SetDlgItemText(home,39,tr(L"普通截屏",L"Screenshot"));
+    SetDlgItemText(home,39,tr(L"普通截图",L"Screenshot"));
+    SetDlgItemText(home,46,tr(L"编辑模式",L"Edit mode"));
     SetDlgItemText(home,36,tr(L"窗口截图",L"Window capture"));
+    SetDlgItemText(home,47,tr(L"编辑模式",L"Edit mode"));
+    SetDlgItemText(home,shortcutToggle,tr(L"启用截图快捷键",L"Enable capture shortcuts"));
+    SetDlgItemText(home,dragSelectionRadio,tr(L"长按框选",L"Drag to select"));
+    SetDlgItemText(home,clickSelectionRadio,tr(L"点击框选",L"Click twice"));
     SetDlgItemText(home,200,tr(L"语言（Language）",L"Language"));
     SetDlgItemText(home,appearanceLabel,tr(L"外观",L"Appearance"));
     SendDlgItemMessage(home,appearanceBox,CB_RESETCONTENT,0,0);
@@ -590,30 +904,46 @@ void translateHome(){
     }
     SelectObject(dc,oldFont);
     ReleaseDC(home,dc);
-    SetDlgItemText(home,208,L"Version v1.1.3");
-    SetDlgItemText(home,209,tr(L"卷影 · Windows 原生滚动长截图工具",L"JuanYing · Native scrolling screenshots for Windows"));
+    SetDlgItemText(home,208,L"Version v1.2.0");
     SetDlgItemText(home,206,tr(L"截图完成后显示通知",L"Notify after saving"));
     SendMessage(folderEdit,EM_SETCUEBANNER,TRUE,(LPARAM)tr(L"留空则每次另存为",L"Blank for Save As"));
-    for(int row=0;row<shortcutCount;++row){
-        HWND keyBox=GetDlgItem(home,shortcutControl(row));
-        LRESULT selected=SendMessage(keyBox,CB_GETCURSEL,0,0);
-        SendMessage(keyBox,CB_DELETESTRING,0,0);
-        SendMessage(keyBox,CB_INSERTSTRING,0,(LPARAM)tr(L"关闭",L"Off"));
-        SendMessage(keyBox,CB_SETCURSEL,selected,0);
-    }
+    for(int row=0;row<shortcutCount;++row) SetDlgItemText(home,shortcutControl(row)+1,tr(L"清除",L"Clear"));
     bindShortcuts();
     updateTray();
 }
 
+constexpr int homeHeight=234, shortcutExtraHeight=32, aboutExtraHeight=-86;
+constexpr int formatY=144, savePreviewY=173, captureButtonY=202;
+
+int pageExtraHeight(){
+    return activePage==1?shortcutExtraHeight:activePage==3?aboutExtraHeight:0;
+}
+
 void selectPage(int next){
+    if(next!=1) cancelShortcutRecording();
     activePage=next;
+    int extra=pageExtraHeight();
+    int height=s(homeHeight+extra);
+    RECT bounds{};
+    GetWindowRect(home,&bounds);
+    int y=bounds.top;
+    MONITORINFO monitor{sizeof(monitor)};
+    if(GetMonitorInfo(MonitorFromWindow(home,MONITOR_DEFAULTTONEAREST),&monitor))
+        y=min(y,max(int(monitor.rcWork.top),int(monitor.rcWork.bottom)-height));
+    SetWindowPos(home,nullptr,bounds.left,y,s(385),height,SWP_NOZORDER|SWP_NOACTIVATE);
+    for(int id:{10,17}){
+        int x=id==10?233:305;
+        SetWindowPos(GetDlgItem(home,id),nullptr,s(x),s(captureButtonY+extra),0,0,SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE);
+    }
     for(int id:{31,32,11,12,13,14,dateFolderCheck,dateFolderBox,savePreviewEdit})
         ShowWindow(GetDlgItem(home,id),activePage==0?SW_SHOWNA:SW_HIDE);
-    for(int id:{36,37,38,39}) ShowWindow(GetDlgItem(home,id),activePage==1?SW_SHOWNA:SW_HIDE);
+    for(const auto& shortcut:shortcuts) ShowWindow(GetDlgItem(home,shortcut.label),activePage==1?SW_SHOWNA:SW_HIDE);
+    for(int id:{37,shortcutToggle}) ShowWindow(GetDlgItem(home,id),activePage==1?SW_SHOWNA:SW_HIDE);
     for(int id=firstShortcutControl;id<endShortcutControls;++id)
         ShowWindow(GetDlgItem(home,id),activePage==1?SW_SHOWNA:SW_HIDE);
-    for(int id:{200,201,202,203,appearanceLabel,appearanceBox,206}) ShowWindow(GetDlgItem(home,id),activePage==2?SW_SHOWNA:SW_HIDE);
-    for(int id=208;id<=211;id++) ShowWindow(GetDlgItem(home,id),activePage==3?SW_SHOWNA:SW_HIDE);
+    for(int id:{200,201,202,203,appearanceLabel,appearanceBox,206,dragSelectionRadio,clickSelectionRadio})
+        ShowWindow(GetDlgItem(home,id),activePage==2?SW_SHOWNA:SW_HIDE);
+    for(int id:{208,210,211}) ShowWindow(GetDlgItem(home,id),activePage==3?SW_SHOWNA:SW_HIDE);
     RedrawWindow(home,nullptr,nullptr,RDW_INVALIDATE|RDW_ALLCHILDREN);
 }
 
@@ -645,6 +975,16 @@ void changeSettings(int id){
     case 206:
         notifySaved=IsDlgButtonChecked(home,206)==BST_CHECKED;
         remember(L"DisableNotifications",!notifySaved);
+        break;
+    case dragSelectionRadio: case clickSelectionRadio:
+        clickSelection=id==clickSelectionRadio;
+        CheckRadioButton(home,dragSelectionRadio,clickSelectionRadio,id);
+        remember(L"ClickSelection",clickSelection);
+        break;
+    case shortcutToggle:
+        shortcutsEnabled=IsDlgButtonChecked(home,id)==BST_CHECKED;
+        remember(L"DisableShortcuts",!shortcutsEnabled);
+        bindShortcuts();
         break;
     }
 }
@@ -920,6 +1260,8 @@ void showWindowOutline(const RECT& rect){
     UpdateWindow(hwnd);
 }
 
+void beginEditor();
+
 void captureForeground(){
     HWND window=GetForegroundWindow();
     RECT bounds{},desktop=virtualScreen();
@@ -941,6 +1283,10 @@ void captureForeground(){
     }
     bool captured=createCaptureBuffer() && readScreen();
     if(captured){
+        if(editShot){
+            beginEditor();
+            return;
+        }
         result.assign(pixels,pixels+size_t(w)*h);
         showWindowOutline(area);
     }
@@ -1121,6 +1467,20 @@ vector<RECT> choices;
 int choice;
 bool manual;
 POINT hover;
+enum class SelectionPhase { idle, pressed, tracking, confirming };
+SelectionPhase selectionPhase;
+
+SelectionPhase selectionPress(SelectionPhase phase){
+    if(phase==SelectionPhase::idle) return SelectionPhase::pressed;
+    if(phase==SelectionPhase::tracking) return SelectionPhase::confirming;
+    return phase;
+}
+
+SelectionPhase selectionRelease(SelectionPhase phase,bool clickTwice){
+    if(phase==SelectionPhase::pressed) return clickTwice?SelectionPhase::tracking:SelectionPhase::idle;
+    if(phase==SelectionPhase::confirming) return SelectionPhase::idle;
+    return phase;
+}
 
 void addChoice(RECT r,POINT p){
     IntersectRect(&r,&r,&screenRect);
@@ -1300,7 +1660,51 @@ void releasePreview(){
     DeleteObject(desktopBmp);
     DeleteObject(shadeBmp);
     vector<RECT>().swap(choices);
-    dragging=manual=false;
+    selectionPhase=SelectionPhase::idle;
+    manual=false;
+}
+
+void updateSelection(HWND hwnd,POINT p){
+    if(abs(p.x-anchor.x)>s(3) || abs(p.y-anchor.y)>s(3)) manual=true;
+    if(manual) highlight(hwnd,{min(anchor.x,p.x),min(anchor.y,p.y),max(anchor.x,p.x),max(anchor.y,p.y)});
+}
+
+void confirmSelection(HWND hwnd){
+    w=area.right-area.left;
+    h=area.bottom-area.top;
+    center=manual?POINT{area.left+w/2,area.top+h/2}:anchor;
+    if(singleShot){
+        RECT clipped{};
+        bool valid=IntersectRect(&clipped,&area,&screenRect) && EqualRect(&clipped,&area) &&
+            (long long)w*h<=20000000;
+        if(!valid){
+            DestroyWindow(hwnd);
+            finish(false,tr(L"请选择屏幕内不超过 2000 万像素的区域。",L"Select an on-screen area up to 20 million pixels."));
+            return;
+        }
+        if(editShot && !createCaptureBuffer()){
+            DestroyWindow(hwnd);
+            finish(false,tr(L"无法创建截图缓冲区。",L"Could not create the capture buffer."));
+            return;
+        }
+        if(!editShot) result.resize(size_t(w)*h);
+        DWORD* output=editShot?pixels:result.data();
+        int stride=screenRect.right-screenRect.left;
+        for(int y=0;y<h;y++)
+            copy_n(snapshot+(area.top-screenRect.top+y)*stride+(area.left-screenRect.left),w,output+y*w);
+        DestroyWindow(hwnd);
+        if(editShot) beginEditor();
+        else finish(true);
+        return;
+    }
+    DestroyWindow(hwnd);
+    if(w<64 || h<100 || (long long)w*h>20000000){
+        finish(false,tr(L"选区至少为 64 × 100，最多 2000 万像素。",L"Select at least 64 by 100 pixels and no more than 20 million pixels."));
+        return;
+    }
+    HWND selected=WindowFromPoint(center);
+    scrollRoot=selected?GetAncestor(selected,GA_ROOT):nullptr;
+    if(!SetTimer(home,2,250,nullptr)) start();
 }
 
 LRESULT CALLBACK selectProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
@@ -1312,8 +1716,12 @@ LRESULT CALLBACK selectProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
         return SendMessage(hwnd,WM_CLOSE,0,0);
     case WM_RBUTTONDOWN:
     case WM_CLOSE:
+        selectionPhase=SelectionPhase::idle;
         DestroyWindow(hwnd);
         returnToTray();
+        return 0;
+    case WM_CAPTURECHANGED:
+        if(selectionPhase!=SelectionPhase::idle) SendMessage(hwnd,WM_CLOSE,0,0);
         return 0;
     case WM_DESTROY:
         releasePreview();
@@ -1322,10 +1730,10 @@ LRESULT CALLBACK selectProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
     case WM_TIMER:
         KillTimer(hwnd,3);
         pendingMove=false;
-        if(!dragging) suggest(hwnd,p);
+        if(selectionPhase==SelectionPhase::idle) suggest(hwnd,p);
         return 0;
     case WM_MOUSEWHEEL:
-        if(!dragging && !choices.empty()){
+        if(selectionPhase==SelectionPhase::idle && !choices.empty()){
             if(pendingMove){
                 KillTimer(hwnd,3);
                 pendingMove=false;
@@ -1336,55 +1744,37 @@ LRESULT CALLBACK selectProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
         }
         return 0;
     case WM_LBUTTONDOWN:
+        if(selectionPhase==SelectionPhase::tracking){
+            updateSelection(hwnd,p);
+            selectionPhase=selectionPress(selectionPhase);
+            return 0;
+        }
+        if(selectionPhase!=SelectionPhase::idle) return 0;
         if(pendingMove || !PtInRect(&area,p)) suggest(hwnd,p);
         KillTimer(hwnd,3);
         pendingMove=false;
-        dragging=true;
+        selectionPhase=selectionPress(selectionPhase);
         manual=false;
         anchor=p;
         SetCapture(hwnd);
+        InvalidateRect(hwnd,nullptr,FALSE);
         return 0;
     case WM_MOUSEMOVE:
-    case WM_LBUTTONUP:
-        if(!dragging){
-            if(msg==WM_MOUSEMOVE && !pendingMove && (abs(p.x-hover.x)>3 || abs(p.y-hover.y)>3))
+        if(selectionPhase==SelectionPhase::idle){
+            if(!pendingMove && (abs(p.x-hover.x)>3 || abs(p.y-hover.y)>3))
                 pendingMove=SetTimer(hwnd,3,16,nullptr)!=0;
-            return 0;
-        }
-        if(abs(p.x-anchor.x)>s(3) || abs(p.y-anchor.y)>s(3)) manual=true;
-        if(manual){
-            highlight(hwnd,{min(anchor.x,p.x),min(anchor.y,p.y),max(anchor.x,p.x),max(anchor.y,p.y)});
-        }
-        if(msg==WM_LBUTTONUP){
-            dragging=false;
+        }else if(selectionPhase!=SelectionPhase::confirming) updateSelection(hwnd,p);
+        return 0;
+    case WM_LBUTTONUP:{
+        auto before=selectionPhase;
+        if(before==SelectionPhase::pressed) updateSelection(hwnd,p);
+        selectionPhase=selectionRelease(before,clickSelection);
+        if(before!=SelectionPhase::idle && selectionPhase==SelectionPhase::idle){
             ReleaseCapture();
-            w=area.right-area.left;
-            h=area.bottom-area.top;
-            center=manual?POINT{area.left+w/2,area.top+h/2}:anchor;
-            if(singleShot){
-                RECT clipped{};
-                bool valid=IntersectRect(&clipped,&area,&screenRect) && EqualRect(&clipped,&area) &&
-                    (long long)w*h<=20000000;
-                if(valid){
-                    int stride=screenRect.right-screenRect.left;
-                    result.resize(size_t(w)*h);
-                    for(int y=0;y<h;y++)
-                        copy_n(snapshot+(area.top-screenRect.top+y)*stride+(area.left-screenRect.left),w,result.data()+y*w);
-                }
-                DestroyWindow(hwnd);
-                finish(valid,valid?nullptr:tr(L"请选择屏幕内不超过 2000 万像素的区域。",L"Select an on-screen area up to 20 million pixels."));
-                return 0;
-            }
-            DestroyWindow(hwnd);
-            if(w<64 || h<100 || (long long)w*h>20000000)
-                finish(false,tr(L"选区至少为 64 × 100，最多 2000 万像素。",L"Select at least 64 by 100 pixels and no more than 20 million pixels."));
-            else {
-                HWND selected=WindowFromPoint(center);
-                scrollRoot=selected?GetAncestor(selected,GA_ROOT):nullptr;
-                if(!SetTimer(home,2,250,nullptr)) start();
-            }
+            confirmSelection(hwnd);
         }
         return 0;
+    }
     case WM_PAINT:{
         PAINTSTRUCT ps;
         HDC display=BeginPaint(hwnd,&ps);
@@ -1406,7 +1796,12 @@ LRESULT CALLBACK selectProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
         SetTextColor(dc,ink);
         SetBkColor(dc,bg);
         wchar_t tip[128];
-        swprintf_s(tip,L"  %d × %d   %s  ",width,height,manual?tr(L"松开开始",L"Release to start"):tr(L"单击选中   滚轮切换   拖动框选   右键取消",L"Click to select   Wheel to resize   Drag to select   Right-click to cancel"));
+        LPCWSTR hint=clickSelection?
+            (selectionPhase==SelectionPhase::idle?tr(L"单击开始   滚轮切换   右键取消",L"Click to start   Wheel to resize   Right-click to cancel"):
+             tr(L"再次单击确认   右键取消",L"Click again to confirm   Right-click to cancel")):
+            (manual?tr(L"松开确认",L"Release to confirm"):
+             tr(L"单击选中   滚轮切换   拖动框选   右键取消",L"Click to select   Wheel to resize   Drag to select   Right-click to cancel"));
+        swprintf_s(tip,L"  %d × %d   %s  ",width,height,hint);
         SIZE size;
         int len=lstrlen(tip);
         GetTextExtentPoint32(dc,tip,len,&size);
@@ -1442,6 +1837,7 @@ constexpr Palette darkPalette{
     RGB(47,60,75),RGB(55,72,91),RGB(54,59,67)
 };
 const Palette& palette(){return darkAppearance?darkPalette:lightPalette;}
+COLORREF shortcutDetailColor(){return darkAppearance?RGB(177,177,177):RGB(106,106,106);}
 
 bool useDarkAppearance(Appearance preference,bool systemDark){
     return preference==Appearance::dark || (preference==Appearance::system && systemDark);
@@ -1467,7 +1863,6 @@ void refreshAppearance(){
     RedrawWindow(home,nullptr,nullptr,RDW_INVALIDATE|RDW_ALLCHILDREN|RDW_ERASE);
 }
 HFONT boldFont,symbolFont;
-constexpr int homeHeight=234, formatY=144, savePreviewY=173, captureButtonY=202;
 RECT box(int x,int y,int width,int height){
     return {s(x),s(y),s(x+width),s(y+height)};
 }
@@ -1489,11 +1884,726 @@ void writeLabel(HDC dc,RECT r,LPCWSTR text,HFONT font,COLORREF color,UINT align=
     DrawText(dc,text,-1,&r,DT_SINGLELINE|DT_VCENTER|align);
 }
 
+enum class MarkTool { rectangle,circle,line,arrow,brush,mosaic };
+enum EditorControl {
+    markShape=1,markLine,markArrow,markBrush,markMosaic,cancelEdit,commitEdit,
+    thinWidth,mediumWidth,thickWidth,rectangleShape,circleShape,
+    redMark,orangeMark,yellowMark,greenMark,tealMark,blueMark,purpleMark
+};
+constexpr int markWidths[]={2,4,8};
+constexpr int mosaicSizes[]={6,12,20};
+constexpr COLORREF markColors[]={RGB(0xe6,0x39,0x46),RGB(0xf4,0xa2,0x61),RGB(0xe9,0xc4,0x6a),
+    RGB(0x52,0xb7,0x88),RGB(0x2a,0x9d,0x8f),RGB(0x45,0x7b,0x9d),RGB(0x9b,0x5d,0xe5)};
+static_assert(_countof(markColors)==purpleMark-redMark+1,"Each color needs a swatch");
+constexpr int noMosaicTint=_countof(markColors);
+struct EditorStyle {
+    LPCWSTR sizeSetting,colorSetting;
+    int sizeIndex,colorIndex;
+};
+EditorStyle editorStyles[]={
+    {},
+    {L"EditorShapeWidth",L"EditorShapeColor",0,0},
+    {L"EditorStraightWidth",L"EditorStraightColor",0,0},
+    {L"EditorArrowWidth",L"EditorArrowColor",0,0},
+    {L"EditorBrushWidth",L"EditorBrushColor",0,0},
+    {L"EditorMosaicSize",L"EditorMosaicColor",1,noMosaicTint}
+};
+constexpr int markButtons[]={markShape,markShape,markLine,markArrow,markBrush,markMosaic};
+constexpr BYTE editShadeAlpha=108;
+constexpr wchar_t editorClass[]=L"JuanEditor";
+constexpr wchar_t editorShadeClass[]=L"JuanEditorShade";
+constexpr UINT dismissEditorMenu=WM_APP+5;
+constexpr UINT undoEditorEdit=WM_APP+6;
+HWND editor,editorShade;
+HFONT editorFont;
+RECT editorImage,editorToolbar,editorMenus[markMosaic+1];
+POINT editorOptionOffsets[2][purpleMark+1];
+MarkTool markTool,markShapeTool;
+int editorMenu,editorDpi;
+bool marking,markSnapping;
+POINT markStart,markEnd;
+RECT brushBounds;
+vector<Gdiplus::Point> brushPoints;
+struct MarkUndo { RECT rect; Frame data; };
+vector<MarkUndo> markHistory;
+size_t undoPixels;
+
+RECT markBounds(POINT a,POINT b){
+    return {min(a.x,b.x),min(a.y,b.y),max(a.x,b.x)+1,max(a.y,b.y)+1};
+}
+
+void pixelate(DWORD* image,int width,int height,RECT region,int blockSize=12,COLORREF tint=CLR_INVALID){
+    RECT imageBounds{0,0,width,height};
+    if(!IntersectRect(&region,&region,&imageBounds)) return;
+    for(int y=region.top;y<region.bottom;y+=blockSize){
+        int bottom=min(y+blockSize,int(region.bottom));
+        for(int x=region.left;x<region.right;x+=blockSize){
+            int right=min(x+blockSize,int(region.right));
+            unsigned red=0,green=0,blue=0;
+            for(int row=y;row<bottom;++row){
+                for(int col=x;col<right;++col){
+                    DWORD color=image[row*width+col];
+                    red+=(color>>16)&255;
+                    green+=(color>>8)&255;
+                    blue+=color&255;
+                }
+            }
+            unsigned count=(right-x)*(bottom-y);
+            red/=count;
+            green/=count;
+            blue/=count;
+            if(tint!=CLR_INVALID){
+                red=(red+GetRValue(tint))/2;
+                green=(green+GetGValue(tint))/2;
+                blue=(blue+GetBValue(tint))/2;
+            }
+            DWORD average=(red<<16)|(green<<8)|blue;
+            for(int row=y;row<bottom;++row) fill(image+row*width+x,image+row*width+right,average);
+        }
+    }
+}
+
+POINT snapMarkEnd(POINT a,POINT b,int width,int height){
+    int dx=b.x-a.x,dy=b.y-a.y;
+    int x=abs(dx),y=abs(dy);
+    if(y*1000<=x*414) return {b.x,a.y};
+    if(x*1000<=y*414) return {a.x,b.y};
+    int step=min((x+y+1)/2,min(dx<0?int(a.x):width-1-int(a.x),dy<0?int(a.y):height-1-int(a.y)));
+    return {a.x+(dx<0?-step:step),a.y+(dy<0?-step:step)};
+}
+
+void drawMark(HDC dc,RECT canvas,MarkTool tool,int width,COLORREF color,POINT a,POINT b,
+    const vector<Gdiplus::Point>* stroke=nullptr){
+    if(!stroke && a.x==b.x && a.y==b.y) return;
+    RECT bounds=markBounds(a,b);
+    Gdiplus::Graphics graphics(dc);
+    graphics.SetClip(Gdiplus::Rect(canvas.left,canvas.top,canvas.right-canvas.left,canvas.bottom-canvas.top));
+    graphics.TranslateTransform(float(canvas.left),float(canvas.top));
+    Gdiplus::Color tone(GetRValue(color),GetGValue(color),GetBValue(color));
+    Gdiplus::Pen pen(tone,float(width));
+    if(tool==MarkTool::mosaic){
+        pen.SetWidth(1.f);
+        pen.SetDashStyle(Gdiplus::DashStyleDash);
+    }else graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+    if(tool==MarkTool::rectangle || tool==MarkTool::mosaic){
+        graphics.DrawRectangle(&pen,bounds.left,bounds.top,bounds.right-bounds.left-1,bounds.bottom-bounds.top-1);
+        return;
+    }
+    if(tool==MarkTool::circle){
+        int size=min(abs(b.x-a.x),abs(b.y-a.y));
+        if(size) graphics.DrawEllipse(&pen,int(a.x)-(b.x<a.x?size:0),int(a.y)-(b.y<a.y?size:0),size,size);
+        return;
+    }
+    if(stroke && !stroke->empty()){
+        if(stroke->size()==1){
+            Gdiplus::SolidBrush dot(tone);
+            graphics.FillEllipse(&dot,int(a.x)-width/2,int(a.y)-width/2,width,width);
+        }else{
+            pen.SetStartCap(Gdiplus::LineCapRound);
+            pen.SetEndCap(Gdiplus::LineCapRound);
+            pen.SetLineJoin(Gdiplus::LineJoinRound);
+            graphics.DrawLines(&pen,stroke->data(),int(stroke->size()));
+        }
+        return;
+    }
+    if(tool==MarkTool::arrow){
+        float dx=float(b.x-a.x),dy=float(b.y-a.y);
+        float length=std::sqrt(dx*dx+dy*dy);
+        float size=min(length*.50f,float(width*(width+3)));
+        Gdiplus::PointF tip(float(b.x),float(b.y)),tail(float(a.x),float(a.y));
+        float ux=dx/length,uy=dy/length;
+        Gdiplus::PointF neck(tip.X-ux*size,tip.Y-uy*size);
+        auto offset=[=](Gdiplus::PointF p,float across){return Gdiplus::PointF(p.X-uy*across,p.Y+ux*across);};
+        float head=size*.39f,shaft=min(head*.60f,max(float(width)*.55f,size*.14f));
+        float tailWidth=min(shaft,max(.45f,width*.075f));
+        Gdiplus::PointF polygon[]={tip,offset(neck,head),offset(neck,shaft),offset(tail,tailWidth),
+            offset(tail,-tailWidth),offset(neck,-shaft),offset(neck,-head)};
+        Gdiplus::SolidBrush brush(tone);
+        graphics.FillPolygon(&brush,polygon,_countof(polygon));
+    }else graphics.DrawLine(&pen,a.x,a.y,b.x,b.y);
+}
+
+RECT toolbarPlacement(RECT image,RECT work,int width,int height,int gap,int menuSpace=0){
+    int x=max(int(work.left),min(int(image.right)-width,int(work.right)-width));
+    int y=image.bottom+gap;
+    if(y+height+menuSpace>work.bottom){
+        int above=min(int(image.top)-gap-height,int(work.bottom)-height-menuSpace);
+        y=above>=work.top?above:int(work.bottom)-height-menuSpace-gap;
+    }
+    y=max(int(work.top),y);
+    return {x,y,x+width,y+height};
+}
+
+RECT editorMenuPlacement(RECT button,RECT work,int width,int height,int gap){
+    int x=max(int(work.left),min(int(button.left),int(work.right)-width));
+    int y=button.bottom+gap;
+    if(y+height>work.bottom) y=max(int(work.top),int(button.top)-gap-height);
+    return {x,y,x+width,y+height};
+}
+
+POINT editorPoint(HWND hwnd){
+    POINT p{};
+    GetCursorPos(&p);
+    ScreenToClient(hwnd,&p);
+    return {max(0L,min(p.x-editorImage.left,LONG(w-1))),max(0L,min(p.y-editorImage.top,LONG(h-1)))};
+}
+
+POINT activeMarkEnd(){
+    bool snap=markSnapping && (markTool==MarkTool::line || markTool==MarkTool::arrow || markTool==MarkTool::brush);
+    return snap?snapMarkEnd(markStart,markEnd,w,h):markEnd;
+}
+
+RECT activeMarkBounds(){
+    return markTool==MarkTool::brush && !markSnapping?brushBounds:markBounds(markStart,activeMarkEnd());
+}
+
+COLORREF editorMarkColor(int tool){
+    int index=editorStyles[tool].colorIndex;
+    return index==noMosaicTint?CLR_INVALID:markColors[index];
+}
+
+RECT clippedMarkBounds(RECT bounds){
+    int width=markWidths[editorStyles[markButtons[int(markTool)]].sizeIndex];
+    int padding=markTool==MarkTool::arrow?width*5+4:width/2+2;
+    InflateRect(&bounds,padding,padding);
+    RECT image{0,0,w,h},clipped{};
+    IntersectRect(&clipped,&bounds,&image);
+    return clipped;
+}
+
+void invalidateMark(HWND hwnd,RECT rect){
+    OffsetRect(&rect,editorImage.left,editorImage.top);
+    if(!IsRectEmpty(&rect)) InvalidateRect(hwnd,&rect,FALSE);
+}
+
+void updateMark(HWND hwnd,POINT next,bool snap){
+    RECT before=activeMarkBounds();
+    POINT previousEnd=markEnd;
+    bool sameMode=markSnapping==snap;
+    markSnapping=snap;
+    markEnd=next;
+    if(markTool==MarkTool::brush && (next.x!=previousEnd.x || next.y!=previousEnd.y)){
+        brushPoints.emplace_back(next.x,next.y);
+        RECT segment=markBounds(previousEnd,next);
+        UnionRect(&brushBounds,&brushBounds,&segment);
+        if(sameMode && !snap){
+            invalidateMark(hwnd,clippedMarkBounds(segment));
+            return;
+        }
+    }
+    RECT after=activeMarkBounds(),dirty{};
+    UnionRect(&dirty,&before,&after);
+    invalidateMark(hwnd,clippedMarkBounds(dirty));
+}
+
+void drawActiveMark(HDC dc,RECT canvas){
+    bool freehand=markTool==MarkTool::brush && !markSnapping;
+    int tool=markButtons[int(markTool)];
+    COLORREF color=editorMarkColor(tool);
+    drawMark(dc,canvas,markTool,markWidths[editorStyles[tool].sizeIndex],color==CLR_INVALID?markColors[0]:color,
+        markStart,activeMarkEnd(),freehand?&brushPoints:nullptr);
+}
+
+void rememberMark(RECT rect){
+    constexpr size_t pixelBudget=24*1024*1024;
+    constexpr size_t maxMarks=64;
+    size_t width=rect.right-rect.left,count=width*(rect.bottom-rect.top);
+    while(!markHistory.empty() && (undoPixels+count>pixelBudget || markHistory.size()>=maxMarks)){
+        undoPixels-=markHistory.front().data.size();
+        markHistory.erase(markHistory.begin());
+    }
+    MarkUndo entry{rect,Frame(count)};
+    GdiFlush();
+    for(int y=rect.top;y<rect.bottom;++y)
+        copy_n(pixels+y*w+rect.left,width,entry.data.data()+size_t(y-rect.top)*width);
+    undoPixels+=count;
+    markHistory.push_back(std::move(entry));
+}
+
+void cancelActiveMark(HWND hwnd){
+    if(!marking) return;
+    marking=false;
+    invalidateMark(hwnd,clippedMarkBounds(activeMarkBounds()));
+    brushPoints.clear();
+}
+
+void undoMark(HWND hwnd){
+    if(marking){
+        cancelActiveMark(hwnd);
+        ReleaseCapture();
+        return;
+    }
+    if(markHistory.empty()) return;
+    const auto& entry=markHistory.back();
+    RECT rect=entry.rect;
+    size_t width=rect.right-rect.left;
+    GdiFlush();
+    for(int y=rect.top;y<rect.bottom;++y)
+        copy_n(entry.data.data()+size_t(y-rect.top)*width,width,pixels+y*w+rect.left);
+    undoPixels-=entry.data.size();
+    markHistory.pop_back();
+    invalidateMark(hwnd,rect);
+}
+
+int editorScale(int n){return MulDiv(n,editorDpi,96);}
+
+bool updateEditorRegion(HWND hwnd,int menu){
+    HRGN shape=CreateRectRgnIndirect(&editorImage);
+    if(!shape) return false;
+    bool ready=true;
+    for(RECT rect:{editorToolbar,editorMenus[menu]}){
+        if(IsRectEmpty(&rect)) continue;
+        HRGN part=CreateRectRgnIndirect(&rect);
+        ready=part && CombineRgn(shape,shape,part,RGN_OR)!=ERROR;
+        if(part) DeleteObject(part);
+        if(!ready) break;
+    }
+    if(ready && SetWindowRgn(hwnd,shape,TRUE)) return true;
+    DeleteObject(shape);
+    return false;
+}
+
+void showEditorMenu(HWND hwnd,int menu,bool focus=false){
+    if(menu==editorMenu || !updateEditorRegion(hwnd,menu)) return;
+    int previousMenu=editorMenu;
+    editorMenu=menu;
+    for(int id=thinWidth;id<=purpleMark;++id){
+        HWND button=GetDlgItem(hwnd,id);
+        if(menu && (id<=thickWidth || id>=redMark || menu==markShape)){
+            if(id<=thickWidth){
+                const LPCWSTR widths[]={tr(L"细",L"Thin"),tr(L"中",L"Medium"),tr(L"粗",L"Thick")};
+                const LPCWSTR blocks[]={tr(L"小像素块",L"Small blocks"),tr(L"中像素块",L"Medium blocks"),tr(L"大像素块",L"Large blocks")};
+                SetWindowText(button,(menu==markMosaic?blocks:widths)[id-thinWidth]);
+            }
+            RECT rect=editorMenus[menu];
+            POINT offset=editorOptionOffsets[menu==markShape][id];
+            SetWindowPos(button,nullptr,rect.left+offset.x,rect.top+offset.y,0,0,
+                SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE|SWP_SHOWWINDOW);
+        }else ShowWindow(button,SW_HIDE);
+    }
+    for(int id=markShape;id<=markMosaic;++id) InvalidateRect(GetDlgItem(hwnd,id),nullptr,FALSE);
+    if(focus){
+        int id=menu?thinWidth+editorStyles[menu].sizeIndex:previousMenu;
+        SetFocus(GetDlgItem(hwnd,id));
+    }
+}
+
+void drawEditorIcon(HDC dc,int x,int y,int id,COLORREF color){
+    Gdiplus::Graphics graphics(dc);
+    graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+    graphics.TranslateTransform(float(x),float(y));
+    graphics.ScaleTransform(editorDpi/96.f,editorDpi/96.f);
+    Gdiplus::Color tone(GetRValue(color),GetGValue(color),GetBValue(color));
+    Gdiplus::Pen pen(tone,1.5f);
+    pen.SetLineJoin(Gdiplus::LineJoinRound);
+    switch(id){
+    case thinWidth: case mediumWidth: case thickWidth:{
+        int index=id-thinWidth;
+        if(editorMenu==markMosaic){
+            float block=2.f+index;
+            Gdiplus::SolidBrush brush(tone);
+            for(int row=0;row<2;++row)
+                for(int col=0;col<3;++col)
+                    if((row+col)%2==0) graphics.FillRectangle(&brush,14.f+(col-1.5f)*block,8.f+(row-1.f)*block,block,block);
+        }else{
+            pen.SetWidth(float(markWidths[index]));
+            graphics.DrawLine(&pen,2,8,26,8);
+        }
+        break;
+    }
+    case markShape:
+        if(markShapeTool==MarkTool::circle) graphics.DrawEllipse(&pen,2,2,12,12);
+        else graphics.DrawRectangle(&pen,2,3,12,10);
+        break;
+    case rectangleShape: graphics.DrawRectangle(&pen,2,3,12,10); break;
+    case circleShape: graphics.DrawEllipse(&pen,2,2,12,12); break;
+    case markLine: graphics.DrawLine(&pen,2,13,13,3); break;
+    case markArrow:{
+        Gdiplus::Point points[]={{2,14},{8,6},{5,5},{14,2},{12,11},{10,8}};
+        Gdiplus::SolidBrush brush(tone);
+        graphics.FillPolygon(&brush,points,_countof(points));
+        break;
+    }
+    case markBrush:{
+        Gdiplus::Point points[]={{1,12},{4,4},{8,10},{12,5},{15,7}};
+        graphics.DrawCurve(&pen,points,_countof(points));
+        break;
+    }
+    case markMosaic:{
+        Gdiplus::SolidBrush brush(tone);
+        graphics.DrawRectangle(&pen,2,2,12,12);
+        for(int row=0;row<3;++row)
+            for(int col=0;col<3;++col)
+                if((row+col)%2==0) graphics.FillRectangle(&brush,3+col*4,3+row*4,2,2);
+        break;
+    }
+    case cancelEdit:
+        graphics.DrawLine(&pen,3,3,13,13);
+        graphics.DrawLine(&pen,3,13,13,3);
+        break;
+    case commitEdit:{
+        Gdiplus::Point points[]={{2,8},{6,12},{14,4}};
+        graphics.DrawLines(&pen,points,_countof(points));
+        break;
+    }
+    }
+}
+
+void drawEditorButton(const DRAWITEMSTRUCT& item){
+    const auto& colors=palette();
+    int id=int(item.CtlID);
+    bool widthOption=id>=thinWidth && id<=thickWidth;
+    bool colorOption=id>=redMark && id<=purpleMark;
+    const auto& style=editorStyles[editorMenu];
+    bool selected=id==commitEdit || id==editorMenu ||
+        (id==markShape && (markTool==MarkTool::rectangle || markTool==MarkTool::circle)) ||
+        (id==markLine && markTool==MarkTool::line) || (id==markArrow && markTool==MarkTool::arrow) ||
+        (id==markBrush && markTool==MarkTool::brush) || (id==markMosaic && markTool==MarkTool::mosaic) ||
+        id==thinWidth+style.sizeIndex || (colorOption && id==redMark+style.colorIndex) ||
+        id==(markShapeTool==MarkTool::circle?circleShape:rectangleShape);
+    int state=SaveDC(item.hDC);
+    RECT r=item.rcItem;
+    paintBox(item.hDC,r,(item.itemState&ODS_SELECTED)?colors.buttonPressed:selected?colors.tab:colors.panel,
+        selected?colors.accent:colors.border);
+    COLORREF tone=selected?colors.tabText:colors.text;
+    COLORREF icon=id==cancelEdit?(darkAppearance?RGB(255,147,150):RGB(164,45,49)):
+        id==commitEdit?(darkAppearance?RGB(131,226,171):RGB(25,108,67)):tone;
+    int iconY=(r.top+r.bottom-editorScale(16))/2;
+    int iconX=widthOption?(r.left+r.right-editorScale(28))/2:r.left+editorScale(7);
+    if(colorOption){
+        RECT swatch=r;
+        InflateRect(&swatch,-editorScale(5),-editorScale(5));
+        paintBox(item.hDC,swatch,markColors[id-redMark],colors.border);
+    }else drawEditorIcon(item.hDC,iconX,iconY,id,icon);
+    if(!widthOption && !colorOption){
+        wchar_t text[32]{};
+        GetWindowText(item.hwndItem,text,_countof(text));
+        RECT label=r;
+        label.left+=editorScale(28);
+        label.right-=editorScale(5);
+        writeLabel(item.hDC,label,text,editorFont,tone,DT_NOPREFIX|DT_END_ELLIPSIS);
+    }
+    if((item.itemState&ODS_FOCUS) && !(item.itemState&ODS_NOFOCUSRECT)){
+        InflateRect(&r,-editorScale(3),-editorScale(3));
+        DrawFocusRect(item.hDC,&r);
+    }
+    RestoreDC(item.hDC,state);
+}
+
+LRESULT CALLBACK editorShadeProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
+    if(msg==WM_LBUTTONDOWN || msg==WM_RBUTTONDOWN){
+        if(editor) SendMessage(editor,dismissEditorMenu,0,0);
+        return 0;
+    }
+    return DefWindowProc(hwnd,msg,wp,lp);
+}
+
+bool prepareEditorShade(HINSTANCE instance){
+    RECT screen=virtualScreen();
+    if(EqualRect(&screen,&area)) return true;
+    HWND shadeWindow=CreateWindowEx(WS_EX_TOPMOST|WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE|WS_EX_LAYERED,editorShadeClass,
+        L"",WS_POPUP,screen.left,screen.top,screen.right-screen.left,screen.bottom-screen.top,
+        home,nullptr,instance,nullptr);
+    if(!shadeWindow) return false;
+    RECT cutout=area;
+    OffsetRect(&cutout,-screen.left,-screen.top);
+    HRGN mask=CreateRectRgn(0,0,screen.right-screen.left,screen.bottom-screen.top);
+    HRGN hole=CreateRectRgnIndirect(&cutout);
+    bool ready=mask && hole && CombineRgn(mask,mask,hole,RGN_DIFF)!=ERROR &&
+        SetLayeredWindowAttributes(shadeWindow,0,editShadeAlpha,LWA_ALPHA) && SetWindowRgn(shadeWindow,mask,FALSE);
+    if(hole) DeleteObject(hole);
+    if(!ready){
+        if(mask) DeleteObject(mask);
+        DestroyWindow(shadeWindow);
+        return false;
+    }
+    editorShade=shadeWindow;
+    return true;
+}
+
+LRESULT CALLBACK editorProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
+    switch(msg){
+    case WM_ERASEBKGND: return 1;
+    case WM_LBUTTONDOWN:{
+        POINT p{};
+        GetCursorPos(&p);
+        ScreenToClient(hwnd,&p);
+        if(editorMenu){
+            RECT menu=editorMenus[editorMenu];
+            if(PtInRect(&menu,p)) return 0;
+            showEditorMenu(hwnd,0);
+        }
+        if(PtInRect(&editorImage,p) && !PtInRect(&editorToolbar,p)){
+            SetFocus(hwnd);
+            markStart=markEnd=editorPoint(hwnd);
+            markSnapping=(wp&MK_SHIFT)!=0;
+            brushPoints.clear();
+            if(markTool==MarkTool::brush){
+                brushPoints.emplace_back(markStart.x,markStart.y);
+                brushBounds=markBounds(markStart,markStart);
+            }
+            marking=true;
+            SetCapture(hwnd);
+        }
+        return 0;
+    }
+    case WM_MOUSEMOVE:
+        if(marking) updateMark(hwnd,editorPoint(hwnd),(wp&MK_SHIFT)!=0);
+        return 0;
+    case WM_KEYDOWN: case WM_KEYUP:
+        if(marking && wp==VK_SHIFT){
+            updateMark(hwnd,markEnd,msg==WM_KEYDOWN);
+            return 0;
+        }
+        break;
+    case WM_LBUTTONUP:
+        if(marking){
+            updateMark(hwnd,editorPoint(hwnd),(wp&MK_SHIFT)!=0);
+            POINT end=activeMarkEnd();
+            RECT bounds=activeMarkBounds();
+            bool hasMark=markTool==MarkTool::brush && !markSnapping;
+            if(markTool==MarkTool::circle) hasMark=markStart.x!=end.x && markStart.y!=end.y;
+            else hasMark=hasMark || markStart.x!=end.x || markStart.y!=end.y;
+            marking=false;
+            ReleaseCapture();
+            if(hasMark){
+                RECT dirty=clippedMarkBounds(bounds);
+                rememberMark(dirty);
+                if(markTool==MarkTool::mosaic)
+                    pixelate(pixels,w,h,bounds,mosaicSizes[editorStyles[markMosaic].sizeIndex],editorMarkColor(markMosaic));
+                else drawActiveMark(buffer,{0,0,w,h});
+                invalidateMark(hwnd,dirty);
+            }
+            brushPoints.clear();
+        }
+        return 0;
+    case WM_CAPTURECHANGED:
+        cancelActiveMark(hwnd);
+        return 0;
+    case dismissEditorMenu:
+        showEditorMenu(hwnd,0,true);
+        return 0;
+    case undoEditorEdit:
+        undoMark(hwnd);
+        return 0;
+    case WM_COMMAND:{
+        int id=LOWORD(wp);
+        if(marking){
+            cancelActiveMark(hwnd);
+            ReleaseCapture();
+        }
+        if(id==commitEdit || id==cancelEdit){
+            bool save=id==commitEdit;
+            if(save){
+                GdiFlush();
+                result.assign(pixels,pixels+size_t(w)*h);
+            }
+            DestroyWindow(hwnd);
+            finish(save);
+            return 0;
+        }
+        if(id>=markShape && id<=markMosaic){
+            if(id==markShape) markTool=markShapeTool;
+            if(id==markLine) markTool=MarkTool::line;
+            if(id==markArrow) markTool=MarkTool::arrow;
+            if(id==markBrush) markTool=MarkTool::brush;
+            if(id==markMosaic) markTool=MarkTool::mosaic;
+            showEditorMenu(hwnd,editorMenu==id?0:id,true);
+        }else if(editorMenu && id>=thinWidth && id<=thickWidth){
+            auto& style=editorStyles[editorMenu];
+            style.sizeIndex=id-thinWidth;
+            remember(style.sizeSetting,style.sizeIndex);
+        }else if(editorMenu && id>=redMark && id<=purpleMark){
+            auto& style=editorStyles[editorMenu];
+            int color=id-redMark;
+            style.colorIndex=editorMenu==markMosaic && style.colorIndex==color?noMosaicTint:color;
+            remember(style.colorSetting,style.colorIndex);
+        }else if(editorMenu==markShape && (id==rectangleShape || id==circleShape)){
+            markTool=markShapeTool=id==rectangleShape?MarkTool::rectangle:MarkTool::circle;
+            remember(L"EditorShape",id==circleShape);
+        }
+        for(int button=markShape;button<=markMosaic;++button) InvalidateRect(GetDlgItem(hwnd,button),nullptr,FALSE);
+        if(editorMenu)
+            for(int button=thinWidth;button<=purpleMark;++button) InvalidateRect(GetDlgItem(hwnd,button),nullptr,FALSE);
+        return 0;
+    }
+    case WM_CLOSE:
+        return SendMessage(hwnd,WM_COMMAND,cancelEdit,0);
+    case WM_DESTROY:
+        marking=false;
+        vector<Gdiplus::Point>().swap(brushPoints);
+        vector<MarkUndo>().swap(markHistory);
+        undoPixels=0;
+        if(editorShade) DestroyWindow(editorShade);
+        editorShade=nullptr;
+        editor=nullptr;
+        return 0;
+    case WM_NCDESTROY:
+        if(editorFont) DeleteObject(editorFont);
+        editorFont=nullptr;
+        break;
+    case WM_DRAWITEM:
+        drawEditorButton(*(DRAWITEMSTRUCT*)lp);
+        return TRUE;
+    case WM_PAINT:{
+        PAINTSTRUCT ps;
+        HDC dc=BeginPaint(hwnd,&ps);
+        RECT dirty{};
+        if(IntersectRect(&dirty,&ps.rcPaint,&editorImage)){
+            BitBlt(dc,dirty.left,dirty.top,dirty.right-dirty.left,dirty.bottom-dirty.top,
+                buffer,dirty.left-editorImage.left,dirty.top-editorImage.top,SRCCOPY);
+            if(marking) drawActiveMark(dc,editorImage);
+            HBRUSH brush=(HBRUSH)GetStockObject(DC_BRUSH);
+            SetDCBrushColor(dc,palette().accent);
+            FrameRect(dc,&editorImage,brush);
+        }
+        if(IntersectRect(&dirty,&ps.rcPaint,&editorToolbar))
+            paintBox(dc,editorToolbar,palette().surface,palette().outline);
+        if(editorMenu){
+            RECT menu=editorMenus[editorMenu];
+            if(IntersectRect(&dirty,&ps.rcPaint,&menu)){
+                paintBox(dc,menu,palette().surface,palette().outline);
+                const auto& offsets=editorOptionOffsets[editorMenu==markShape];
+                for(int group:{rectangleShape,redMark}){
+                    if(group==rectangleShape && editorMenu!=markShape) continue;
+                    int previousOption=group==rectangleShape?thickWidth:editorMenu==markShape?circleShape:thickWidth;
+                    if(offsets[group].y==offsets[previousOption].y){
+                        int x=menu.left+offsets[group].x-editorScale(5),y=menu.top+offsets[group].y;
+                        paintBox(dc,{x,y,x+editorScale(1),y+editorScale(24)},palette().outline);
+                    }
+                }
+            }
+        }
+        EndPaint(hwnd,&ps);
+        return 0;
+    }
+    }
+    return DefWindowProc(hwnd,msg,wp,lp);
+}
+
+void beginEditor(){
+    HINSTANCE instance=GetModuleHandle(nullptr);
+    MONITORINFO monitor{sizeof(monitor)};
+    if(!GetMonitorInfo(MonitorFromRect(&area,MONITOR_DEFAULTTONEAREST),&monitor)) monitor.rcWork=virtualScreen();
+    RECT work=monitor.rcWork;
+    HWND hwnd=CreateWindowEx(WS_EX_TOPMOST|WS_EX_TOOLWINDOW|WS_EX_CONTROLPARENT,editorClass,
+        tr(L"编辑截图",L"Edit screenshot"),WS_POPUP|WS_CLIPCHILDREN,work.left,work.top,1,1,home,nullptr,instance,nullptr);
+    if(!hwnd){
+        finish(false,tr(L"无法打开截图编辑器。",L"Could not open the screenshot editor."));
+        return;
+    }
+    editor=hwnd;
+    marking=false;
+    markTool=markShapeTool=setting(L"EditorShape")==1?MarkTool::circle:MarkTool::rectangle;
+    DWORD previousWidth=setting(L"EditorLineWidth");
+    for(int tool=markShape;tool<=markMosaic;++tool){
+        auto& style=editorStyles[tool];
+        bool mosaic=tool==markMosaic;
+        style.sizeIndex=int(min(setting(style.sizeSetting,mosaic?1:previousWidth),DWORD(_countof(markWidths)-1)));
+        DWORD color=setting(style.colorSetting,mosaic?noMosaicTint:0);
+        style.colorIndex=color<_countof(markColors)?int(color):mosaic?noMosaicTint:0;
+    }
+    editorMenu=0;
+    editorDpi=GetDpiForWindow(editor);
+    editorFont=CreateFont(-editorScale(12),0,0,0,FW_NORMAL,0,0,0,DEFAULT_CHARSET,0,0,CLEARTYPE_QUALITY,0,L"Microsoft YaHei UI");
+    const LPCWSTR labels[]={L"",tr(L"形状",L"Shape"),tr(L"直线",L"Line"),
+        tr(L"箭头",L"Arrow"),tr(L"画笔",L"Brush"),tr(L"马赛克",L"Mosaic"),tr(L"取消",L"Cancel"),tr(L"确认",L"Confirm"),
+        tr(L"细",L"Thin"),tr(L"中",L"Medium"),tr(L"粗",L"Thick"),tr(L"矩形",L"Rectangle"),tr(L"圆形",L"Circle"),
+        tr(L"红",L"Red"),tr(L"橙",L"Orange"),tr(L"黄",L"Yellow"),tr(L"绿",L"Green"),
+        tr(L"青",L"Teal"),tr(L"蓝",L"Blue"),tr(L"紫",L"Purple")};
+    int gap=editorScale(4),buttonHeight=editorScale(24);
+    int widths[_countof(labels)]{};
+    POINT positions[_countof(labels)]{};
+    HDC dc=GetDC(hwnd);
+    int state=SaveDC(dc);
+    SelectObject(dc,editorFont);
+    for(int id=markShape;id<=purpleMark;++id){
+        SIZE extent{};
+        GetTextExtentPoint32(dc,labels[id],lstrlen(labels[id]),&extent);
+        widths[id]=id>=redMark?editorScale(26):
+            id>=thinWidth && id<=thickWidth?editorScale(42):max(editorScale(52),int(extent.cx)+editorScale(37));
+    }
+    RestoreDC(dc,state);
+    ReleaseDC(hwnd,dc);
+    auto layout=[&](int first,int last,POINT* offsets,bool shapes=true){
+        int rowWidth=gap,width=0,rows=1;
+        for(int id=first;id<=last;++id){
+            if(!shapes && (id==rectangleShape || id==circleShape)) continue;
+            int separation=id==rectangleShape || id==redMark?gap*2:0;
+            if(rowWidth>gap && rowWidth+separation+widths[id]+gap>work.right-work.left){
+                ++rows;
+                rowWidth=gap;
+            }else rowWidth+=separation;
+            offsets[id]={rowWidth,gap+(rows-1)*(buttonHeight+gap)};
+            rowWidth+=widths[id]+gap;
+            width=max(width,rowWidth);
+        }
+        return SIZE{width,gap+rows*(buttonHeight+gap)};
+    };
+    SIZE bar=layout(markShape,commitEdit,positions);
+    SIZE widthMenu=layout(thinWidth,purpleMark,editorOptionOffsets[0],false);
+    SIZE shapeMenu=layout(thinWidth,purpleMark,editorOptionOffsets[1]);
+    RECT toolbar=toolbarPlacement(area,work,bar.cx,bar.cy,gap,max(widthMenu.cy,shapeMenu.cy)+gap);
+    RECT bounds{};
+    UnionRect(&bounds,&area,&toolbar);
+    for(int id=markShape;id<=markMosaic;++id){
+        SIZE size=id==markShape?shapeMenu:widthMenu;
+        int x=toolbar.left+positions[id].x;
+        RECT button{x,toolbar.top,x+widths[id],toolbar.bottom};
+        editorMenus[id]=editorMenuPlacement(button,work,size.cx,size.cy,gap);
+        UnionRect(&bounds,&bounds,&editorMenus[id]);
+    }
+    editorImage=area;
+    editorToolbar=toolbar;
+    for(RECT* rect:{&editorImage,&editorToolbar})
+        OffsetRect(rect,-bounds.left,-bounds.top);
+    for(int id=markShape;id<=markMosaic;++id) OffsetRect(&editorMenus[id],-bounds.left,-bounds.top);
+    bool ready=SetWindowPos(editor,nullptr,bounds.left,bounds.top,bounds.right-bounds.left,bounds.bottom-bounds.top,
+        SWP_NOZORDER|SWP_NOACTIVATE) && updateEditorRegion(editor,0) && prepareEditorShade(instance);
+    for(int id=markShape;id<=purpleMark && ready;++id){
+        bool main=id<=commitEdit;
+        RECT panel=main?editorToolbar:editorMenus[markShape];
+        POINT offset=main?positions[id]:editorOptionOffsets[1][id];
+        DWORD style=WS_CHILD|WS_TABSTOP|BS_OWNERDRAW|(main?WS_VISIBLE:0);
+        ready=CreateWindow(L"BUTTON",labels[id],style,panel.left+offset.x,panel.top+offset.y,
+            widths[id],buttonHeight,editor,(HMENU)INT_PTR(id),instance,nullptr)!=nullptr;
+    }
+    if(!ready){
+        DestroyWindow(hwnd);
+        finish(false,tr(L"无法打开截图编辑器。",L"Could not open the screenshot editor."));
+        return;
+    }
+    ImmAssociateContext(editor,nullptr);
+    if(editorShade){
+        ShowWindow(editorShade,SW_SHOWNOACTIVATE);
+        SetWindowPos(editor,HWND_TOPMOST,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);
+    }
+    ShowWindow(editor,SW_SHOW);
+    SetForegroundWindow(editor);
+    SetFocus(editor);
+}
+
+HWND hovered;
+
+RECT editFrame(int id){
+    return id==13?box(79,73,151,26):box(39,savePreviewY-4,336,26);
+}
+
+void invalidateControl(HWND hwnd){
+    if(!hwnd) return;
+    int id=GetDlgCtrlID(hwnd);
+    if(id==13 || id==savePreviewEdit){
+        RECT r=editFrame(id);
+        InvalidateRect(home,&r,FALSE);
+    }
+    InvalidateRect(hwnd,nullptr,FALSE);
+}
+
 void drawComboText(HWND combo,HDC dc,RECT r,int index,COLORREF color){
     if(index==CB_ERR) return;
     wchar_t text[64]{};
     SendMessage(combo,CB_GETLBTEXT,index,(LPARAM)text);
-    r.left+=s(5);
+    r.left+=s(8);
     writeLabel(dc,r,text,(HFONT)SendMessage(combo,WM_GETFONT,0,0),color,DT_NOPREFIX|DT_END_ELLIPSIS);
 }
 
@@ -1501,9 +2611,8 @@ void drawComboItem(const DRAWITEMSTRUCT& item){
     const auto& colors=palette();
     bool selected=(item.itemState&ODS_SELECTED)!=0;
     bool disabled=!IsWindowEnabled(item.hwndItem);
-    COLORREF background=selected?(darkAppearance?colors.tabPressed:GetSysColor(COLOR_HIGHLIGHT)):
-        darkAppearance?colors.field:GetSysColor(COLOR_WINDOW);
-    COLORREF text=disabled?colors.muted:selected && !darkAppearance?GetSysColor(COLOR_HIGHLIGHTTEXT):colors.text;
+    COLORREF background=selected?colors.tab:colors.panel;
+    COLORREF text=disabled?colors.muted:selected?colors.tabText:colors.text;
     int state=SaveDC(item.hDC);
     paintBox(item.hDC,item.rcItem,background);
     drawComboText(item.hwndItem,item.hDC,item.rcItem,int(item.itemID),text);
@@ -1511,13 +2620,16 @@ void drawComboItem(const DRAWITEMSTRUCT& item){
     RestoreDC(item.hDC,state);
 }
 
-void drawDarkCombo(HWND hwnd,HDC dc){
+void drawComboField(HWND hwnd,HDC dc){
     const auto& colors=palette();
     RECT field;
     GetClientRect(hwnd,&field);
     bool enabled=IsWindowEnabled(hwnd);
-    bool focus=GetFocus()==hwnd;
-    paintBox(dc,field,enabled?colors.field:colors.panel,focus?colors.accent:colors.border);
+    bool dropped=SendMessage(hwnd,CB_GETDROPPEDSTATE,0,0)!=0;
+    bool focus=GetFocus()==hwnd || dropped;
+    bool hot=enabled && hovered==hwnd;
+    paintBox(dc,field,dropped?colors.buttonPressed:hot?colors.buttonHover:colors.panel,
+        enabled && (focus||hot)?colors.accent:colors.border);
     int x=field.right-s(11),y=(field.top+field.bottom)/2;
     RECT text=field;
     text.right-=s(20);
@@ -1529,54 +2641,76 @@ void drawDarkCombo(HWND hwnd,HDC dc){
 }
 
 LRESULT CALLBACK comboProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp,UINT_PTR,DWORD_PTR){
-    if(darkAppearance){
-        if(msg==WM_ERASEBKGND) return TRUE;
-        if(msg==WM_PAINT){
-            PAINTSTRUCT ps;
-            HDC dc=BeginPaint(hwnd,&ps);
-            drawDarkCombo(hwnd,dc);
-            EndPaint(hwnd,&ps);
-            return 0;
-        }
-        if(msg==WM_PRINTCLIENT){
-            HDC dc=(HDC)wp;
-            int state=SaveDC(dc);
-            drawDarkCombo(hwnd,dc);
-            RestoreDC(dc,state);
-            return 0;
-        }
-        if(msg==WM_CTLCOLORLISTBOX){
-            HDC dc=(HDC)wp;
-            SetBkColor(dc,palette().field);
-            SetDCBrushColor(dc,palette().field);
-            return (LRESULT)GetStockObject(DC_BRUSH);
-        }
+    if(msg==WM_ERASEBKGND) return TRUE;
+    if(msg==WM_PAINT){
+        PAINTSTRUCT ps;
+        HDC dc=BeginPaint(hwnd,&ps);
+        drawComboField(hwnd,dc);
+        EndPaint(hwnd,&ps);
+        return 0;
+    }
+    if(msg==WM_PRINTCLIENT){
+        HDC dc=(HDC)wp;
+        int state=SaveDC(dc);
+        drawComboField(hwnd,dc);
+        RestoreDC(dc,state);
+        return 0;
+    }
+    if(msg==WM_CTLCOLORLISTBOX){
+        HDC dc=(HDC)wp;
+        SetBkColor(dc,palette().panel);
+        SetDCBrushColor(dc,palette().panel);
+        return (LRESULT)GetStockObject(DC_BRUSH);
     }
     LRESULT handled=DefSubclassProc(hwnd,msg,wp,lp);
-    if(darkAppearance && (msg==CB_SETCURSEL || msg==WM_SETFOCUS || msg==WM_KILLFOCUS || msg==WM_ENABLE))
+    if(msg==CB_SETCURSEL || msg==CB_SHOWDROPDOWN || msg==WM_SETFOCUS || msg==WM_KILLFOCUS || msg==WM_ENABLE)
         InvalidateRect(hwnd,nullptr,FALSE);
     return handled;
 }
 
-void drawDarkCheckbox(const NMCUSTOMDRAW& item){
+void drawCheckControl(const NMCUSTOMDRAW& item,bool toggle,bool radio){
     const auto& colors=palette();
     int state=SaveDC(item.hdc);
     bool checked=SendMessage(item.hdr.hwndFrom,BM_GETCHECK,0,0)==BST_CHECKED;
     bool pressed=(item.uItemState&CDIS_SELECTED)!=0;
     bool hot=(item.uItemState&CDIS_HOT)!=0;
     int x=item.rc.left+1,y=(item.rc.top+item.rc.bottom-s(12))/2;
-    RECT square{x,y,x+s(12),y+s(12)};
     paintBox(item.hdc,item.rc,colors.panel);
-    paintBox(item.hdc,square,checked?(pressed?colors.tabText:colors.accent):hot?colors.buttonHover:colors.field,
-        checked||hot?colors.accent:colors.border);
-    if(checked){
-        POINT mark[]={{x+s(3),y+s(6)},{x+s(5),y+s(8)},{x+s(9),y+s(4)}};
-        SetDCPenColor(item.hdc,colors.surface);
+    if(toggle){
+        SelectObject(item.hdc,GetStockObject(DC_BRUSH));
         SelectObject(item.hdc,GetStockObject(DC_PEN));
-        Polyline(item.hdc,mark,_countof(mark));
+        SetDCPenColor(item.hdc,checked||hot?colors.accent:colors.border);
+        SetDCBrushColor(item.hdc,checked?colors.accent:pressed?colors.buttonPressed:colors.field);
+        RoundRect(item.hdc,x,y,x+s(24),y+s(12),s(12),s(12));
+        int knob=x+s(checked?14:2);
+        COLORREF fill=checked?colors.surface:colors.muted;
+        SetDCBrushColor(item.hdc,fill);
+        SetDCPenColor(item.hdc,fill);
+        Ellipse(item.hdc,knob,y+s(2),knob+s(8),y+s(10));
+    }else if(radio){
+        SelectObject(item.hdc,GetStockObject(DC_BRUSH));
+        SelectObject(item.hdc,GetStockObject(DC_PEN));
+        SetDCPenColor(item.hdc,checked||hot?colors.accent:colors.border);
+        SetDCBrushColor(item.hdc,pressed?colors.buttonPressed:hot?colors.buttonHover:colors.panel);
+        Ellipse(item.hdc,x,y,x+s(12),y+s(12));
+        if(checked){
+            SetDCPenColor(item.hdc,colors.accent);
+            SetDCBrushColor(item.hdc,colors.accent);
+            Ellipse(item.hdc,x+s(3),y+s(3),x+s(9),y+s(9));
+        }
+    }else{
+        RECT square{x,y,x+s(12),y+s(12)};
+        paintBox(item.hdc,square,checked?(pressed?colors.tabText:colors.accent):hot?colors.buttonHover:colors.field,
+            checked||hot?colors.accent:colors.border);
+        if(checked){
+            POINT mark[]={{x+s(3),y+s(6)},{x+s(5),y+s(8)},{x+s(9),y+s(4)}};
+            SetDCPenColor(item.hdc,colors.surface);
+            SelectObject(item.hdc,GetStockObject(DC_PEN));
+            Polyline(item.hdc,mark,_countof(mark));
+        }
     }
     RECT label=item.rc;
-    label.left=x+s(16);
+    label.left=x+s(toggle?29:16);
     wchar_t text[64]{};
     GetWindowText(item.hdr.hwndFrom,text,_countof(text));
     writeLabel(item.hdc,label,text,(HFONT)SendMessage(item.hdr.hwndFrom,WM_GETFONT,0,0),colors.text);
@@ -1595,35 +2729,54 @@ void drawHome(HWND hwnd){
     PAINTSTRUCT ps;
     HDC dc=BeginPaint(hwnd,&ps);
     int state=SaveDC(dc);
-    paintBox(dc,box(0,0,385,homeHeight),colors.surface,colors.outline);
+    int extra=pageExtraHeight();
+    paintBox(dc,box(0,0,385,homeHeight+extra),colors.surface,colors.outline);
     writeLabel(dc,box(16,0,240,30),appName(),boldFont,colors.text);
-    paintBox(dc,box(5,56,375,140),colors.panel,colors.outline);
+    paintBox(dc,box(5,56,375,140+extra),colors.panel,colors.outline);
     if(activePage==0){
-        paintBox(dc,box(79,73,151,26),colors.field,colors.border);
+        for(int id:{13,savePreviewEdit}){
+            HWND field=GetDlgItem(home,id);
+            paintBox(dc,editFrame(id),colors.panel,
+                field && (GetFocus()==field || hovered==field)?colors.accent:colors.border);
+        }
         paintBox(dc,box(16,137,359,1),colors.outline);
         writeLabel(dc,box(16,savePreviewY,18,18),L"\xE946",symbolFont,colors.muted,DT_CENTER);
     }else if(activePage==1){
-        paintBox(dc,box(276,64,1,82),colors.outline);
+        SelectObject(dc,labelFont);
+        for(int row:{2,4}){
+            wchar_t title[32]{};
+            GetDlgItemText(home,shortcuts[row-1].label,title,_countof(title));
+            SIZE first{};
+            GetTextExtentPoint32(dc,title,1,&first);
+            int x=s(15)+first.cx;
+            int y=s(shortcutRowY(row)+12);
+            paintBox(dc,{x,s(shortcutRowY(row-1)+20),x+s(1),y+s(1)},shortcutDetailColor());
+            paintBox(dc,{x,y,s(34),y+s(1)},shortcutDetailColor());
+        }
     }else if(activePage==2){
-        paintBox(dc,box(164,72,1,99),colors.outline);
+        paintBox(dc,box(164,72,1,106),colors.outline);
     }
     RestoreDC(dc,state);
     EndPaint(hwnd,&ps);
 }
 
-HWND hovered;
 LRESULT CALLBACK buttonProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp,UINT_PTR,DWORD_PTR){
     if(msg==WM_MOUSEMOVE && hovered!=hwnd){
         TRACKMOUSEEVENT track{sizeof(track),TME_LEAVE,hwnd,0};
         if(TrackMouseEvent(&track)){
             HWND old=hovered;
             hovered=hwnd;
-            if(old) InvalidateRect(old,nullptr,FALSE);
-            InvalidateRect(hwnd,nullptr,FALSE);
+            invalidateControl(old);
+            invalidateControl(hwnd);
         }
     }else if(hovered==hwnd && (msg==WM_MOUSELEAVE || msg==WM_NCDESTROY || (msg==WM_SHOWWINDOW && !wp))){
         hovered=nullptr;
-        if(msg==WM_MOUSELEAVE) InvalidateRect(hwnd,nullptr,FALSE);
+        if(msg==WM_MOUSELEAVE) invalidateControl(hwnd);
+    }
+    if(msg==WM_SETFOCUS || msg==WM_KILLFOCUS){
+        if(msg==WM_KILLFOCUS && shortcutRecording>=0 && GetDlgCtrlID(hwnd)==shortcutControl(shortcutRecording))
+            cancelShortcutRecording();
+        invalidateControl(hwnd);
     }
     return DefSubclassProc(hwnd,msg,wp,lp);
 }
@@ -1649,7 +2802,10 @@ void drawButton(const DRAWITEMSTRUCT& item){
         writeLabel(dc,r,id==40?L"\xE921":id==41?L"\xE922":L"\xE8BB",symbolFont,
             id==41?colors.border:closeHot?RGB(255,255,255):colors.text,DT_CENTER);
     }else{
-        paintBox(dc,r,pressed?colors.buttonPressed:hot?colors.buttonHover:colors.panel,hot?colors.accent:colors.border);
+        bool enabled=!(item.itemState&ODS_DISABLED);
+        bool capturing=shortcutRecording>=0 && id==shortcutControl(shortcutRecording);
+        paintBox(dc,r,pressed?colors.buttonPressed:hot?colors.buttonHover:capturing?colors.tab:colors.panel,
+            enabled && (hot || capturing)?colors.accent:colors.border);
         if(id==11 || id==12){
             Gdiplus::Graphics g(dc);
             g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
@@ -1670,7 +2826,8 @@ void drawButton(const DRAWITEMSTRUCT& item){
             }
             r.left=s(22);
         }
-        writeLabel(dc,r,text,labelFont,colors.text,flags);
+        if(id>=firstShortcutControl && id<endShortcutControls) flags|=DT_NOPREFIX|DT_END_ELLIPSIS;
+        writeLabel(dc,r,text,labelFont,enabled?colors.text:colors.muted,flags);
     }
     if((item.itemState&ODS_FOCUS) && !(item.itemState&ODS_NOFOCUSRECT)){
         RECT focus=item.rcItem;
@@ -1756,6 +2913,7 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
             showSavePreview();
             SetTimer(hwnd,datePreviewTimer,1000,nullptr);
         }else{
+            cancelShortcutRecording();
             KillTimer(hwnd,datePreviewTimer);
             if(!busy) SetTimer(hwnd,idleTimer,idleDelayMs,nullptr);
         }
@@ -1773,11 +2931,14 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
     }
     case WM_NOTIFY:{
         auto header=reinterpret_cast<NMHDR*>(lp);
-        if(darkAppearance && header->code==NM_CUSTOMDRAW &&
-           (GetWindowLong(header->hwndFrom,GWL_STYLE)&BS_TYPEMASK)==BS_AUTOCHECKBOX){
+        bool toggle=header->idFrom==shortcutToggle;
+        bool radio=header->idFrom==dragSelectionRadio || header->idFrom==clickSelectionRadio;
+        LONG style=GetWindowLong(header->hwndFrom,GWL_STYLE)&BS_TYPEMASK;
+        if((darkAppearance || toggle) && header->code==NM_CUSTOMDRAW &&
+           (style==BS_AUTOCHECKBOX || (radio && style==BS_AUTORADIOBUTTON))){
             const auto& item=*(NMCUSTOMDRAW*)lp;
             if(item.dwDrawStage==CDDS_PREPAINT){
-                drawDarkCheckbox(item);
+                drawCheckControl(item,toggle,radio);
                 return CDRF_SKIPDEFAULT;
             }
         }
@@ -1806,15 +2967,14 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
     case WM_CTLCOLORLISTBOX:
     case WM_CTLCOLOREDIT:
     case WM_CTLCOLORSTATIC:{
-        if(msg==WM_CTLCOLORLISTBOX && !darkAppearance) break;
         const auto& colors=palette();
         int id=GetDlgCtrlID((HWND)lp);
         COLORREF text=(id==208 || id==savePreviewEdit)?colors.muted:colors.text;
+        if(id==46 || id==47) text=shortcutDetailColor();
         if(darkAppearance && (id==210 || id==211)) text=colors.accent;
-        COLORREF background=msg==WM_CTLCOLORSTATIC?colors.panel:colors.field;
         SetTextColor((HDC)wp,text);
-        SetBkColor((HDC)wp,background);
-        SetDCBrushColor((HDC)wp,background);
+        SetBkColor((HDC)wp,colors.panel);
+        SetDCBrushColor((HDC)wp,colors.panel);
         return (LRESULT)GetStockObject(DC_BRUSH);
     }
 
@@ -1838,8 +2998,13 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
             return 0;
         }
         if(((LOWORD(wp)==201 || LOWORD(wp)==appearanceBox) && HIWORD(wp)==CBN_SELCHANGE) ||
-           ((LOWORD(wp)==202 || LOWORD(wp)==203 || LOWORD(wp)==206) && HIWORD(wp)==BN_CLICKED))
+           ((LOWORD(wp)==202 || LOWORD(wp)==203 || LOWORD(wp)==206 ||
+             LOWORD(wp)==dragSelectionRadio || LOWORD(wp)==clickSelectionRadio || LOWORD(wp)==shortcutToggle) &&
+            HIWORD(wp)==BN_CLICKED))
             changeSettings(LOWORD(wp));
+        if((LOWORD(wp)==14 || LOWORD(wp)==201 || LOWORD(wp)==dateFolderBox || LOWORD(wp)==appearanceBox) &&
+           (HIWORD(wp)==CBN_DROPDOWN || HIWORD(wp)==CBN_CLOSEUP || HIWORD(wp)==CBN_SELCHANGE))
+            InvalidateRect((HWND)lp,nullptr,FALSE);
         if(LOWORD(wp)==11) chooseFolder();
         if(LOWORD(wp)==12) SetWindowText(folderEdit,L"");
         if(LOWORD(wp)==13 && HIWORD(wp)==EN_CHANGE) folderChanged();
@@ -1861,16 +3026,32 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
                 showSavePreview();
             }
         }
-        if(LOWORD(wp)>=firstShortcutControl && LOWORD(wp)<endShortcutControls &&
-           HIWORD(wp)==((LOWORD(wp)-firstShortcutControl)%controlsPerShortcut==0?CBN_SELCHANGE:BN_CLICKED))
-            bindShortcuts(true);
-        if(LOWORD(wp)==18 && !busy && IsWindowEnabled(hwnd)){
+        if(LOWORD(wp)>=firstShortcutControl && LOWORD(wp)<endShortcutControls && HIWORD(wp)==BN_CLICKED){
+            int row=(LOWORD(wp)-firstShortcutControl)/controlsPerShortcut;
+            if(LOWORD(wp)!=shortcutControl(row)){
+                cancelShortcutRecording(false);
+                writeShortcut(row,{});
+                bindShortcuts();
+            }else if(shortcutRecording==row) cancelShortcutRecording();
+            else{
+                cancelShortcutRecording(false);
+                SetFocus(GetDlgItem(hwnd,shortcutControl(row)));
+                shortcutRecording=row;
+                unbindShortcuts();
+                showShortcutBinding(row);
+                SetWindowText(shortcutStatus,L"");
+            }
+            return 0;
+        }
+        if((LOWORD(wp)==18 || LOWORD(wp)==20) && !busy && IsWindowEnabled(hwnd)){
             busy=true;
+            editShot=LOWORD(wp)==20;
             captureForeground();
             return 0;
         }
-        if((LOWORD(wp)==10 || LOWORD(wp)==17) && !busy && IsWindowEnabled(hwnd)){
-            singleShot=LOWORD(wp)==17;
+        if((LOWORD(wp)==10 || LOWORD(wp)==17 || LOWORD(wp)==19) && !busy && IsWindowEnabled(hwnd)){
+            singleShot=LOWORD(wp)!=10;
+            editShot=LOWORD(wp)==19;
             busy=true;
             if(windowOutline) DestroyWindow(windowOutline);
             ShowWindow(hwnd,SW_HIDE);
@@ -1962,8 +3143,8 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
         }
         return 0;
     case WM_HOTKEY:
-        if(!recording && wp>=firstShortcut && wp<firstShortcut+shortcutCount){
-            PostMessage(hwnd,WM_COMMAND,shortcuts[wp-firstShortcut].command,0);
+        if(wp>=firstShortcut && wp<firstShortcut+shortcutCount && !recording){
+            PostMessage(hwnd,shortcutPressed,wp-firstShortcut,0);
             return 0;
         }
         if(recording && (wp<=3 || (HIWORD(lp)==VK_F8 && !LOWORD(lp)))){
@@ -1975,10 +3156,26 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
             }
         }
         return 0;
+    case WM_INPUT:
+        if(rawShortcuts) handleShortcutInput((HRAWINPUT)lp);
+        break;
+    case WM_INPUT_DEVICE_CHANGE:
+        heldKeys.count=0;
+        return 0;
+    case shortcutPressed:
+        if(wp<shortcutCount && !busy && shortcutsEnabled && shortcutRecording<0 && IsWindowEnabled(hwnd))
+            SendMessage(hwnd,WM_COMMAND,shortcuts[wp].command,0);
+        return 0;
     case WM_ENDSESSION:
         if(wp) releaseMouse();
         return 0;
-    case WM_DESTROY: Shell_NotifyIcon(NIM_DELETE,&tray); releaseMouse(); unbindShortcuts(); PostQuitMessage(0);return 0;
+    case WM_DESTROY:
+        Shell_NotifyIcon(NIM_DELETE,&tray);
+        releaseMouse();
+        unbindShortcuts();
+        syncShortcutInput(false);
+        PostQuitMessage(0);
+        return 0;
     }
     return DefWindowProc(hwnd,msg,wp,lp);
 }
@@ -1997,9 +3194,9 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,LPWSTR args,int){
         if(dateSubfolder(date,DateGrouping::week)!=L"26-12-2") return 27;
         date={2027,5,1,31};
         if(dateSubfolder(date,DateGrouping::week)!=L"27-05-6") return 28;
-        if(shortcutKey(0) || shortcutKey(1)!=VK_F1 || shortcutKey(12)!=VK_F12 ||
-           shortcutKey(13)!='A' || shortcutKey(38)!='Z' || shortcutKey(39)!='0' ||
-           shortcutKey(48)!='9' || shortcutKey(49)) return 24;
+        if(legacyShortcutKey(0) || legacyShortcutKey(1)!=VK_F1 || legacyShortcutKey(12)!=VK_F12 ||
+           legacyShortcutKey(13)!='A' || legacyShortcutKey(38)!='Z' || legacyShortcutKey(39)!='0' ||
+           legacyShortcutKey(48)!='9' || legacyShortcutKey(49)) return 24;
         if(!waitingForMotion(219) || waitingForMotion(220)) return 21;
         matchedFrames=1;
         if(!waitingForMotion(159) || waitingForMotion(160)) return 22;
@@ -2190,6 +3387,78 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,LPWSTR args,int){
         listStart.assign(list.begin(),list.begin()+w*h);
         Frame repeated(list.begin()+67*w,list.begin()+(67+h)*w);
         if(displacement(listStart,repeated)!=-1) return 31;
+        auto selection=selectionPress(SelectionPhase::idle);
+        if(selectionRelease(selection,false)!=SelectionPhase::idle) return 32;
+        selection=selectionRelease(selection,true);
+        if(selection!=SelectionPhase::tracking || selectionRelease(selection,true)!=selection) return 33;
+        selection=selectionPress(selection);
+        if(selection!=SelectionPhase::confirming || selectionRelease(selection,true)!=SelectionPhase::idle) return 34;
+
+        RECT work{-500,0,0,400};
+        RECT toolbar=toolbarPlacement({-30,60,0,120},work,160,30,4);
+        if(toolbar.left!=-160 || toolbar.top!=124) return 35;
+        toolbar=toolbarPlacement({-30,300,0,399},work,160,30,4);
+        if(toolbar.top!=266) return 36;
+        toolbar=toolbarPlacement(work,work,160,30,4);
+        if(toolbar.top<work.top || toolbar.bottom>work.bottom) return 37;
+        RECT popup=editorMenuPlacement({-35,120,0,145},work,160,28,4);
+        if(popup.left!=-160 || popup.top!=149) return 47;
+        popup=editorMenuPlacement({-35,360,0,390},work,160,28,4);
+        if(popup.bottom!=356 || popup.right>work.right) return 48;
+        POINT snapped=snapMarkEnd({20,20},{44,39},60,50);
+        if(snapped.x!=42 || snapped.y!=42) return 49;
+        snapped=snapMarkEnd({54,40},{59,49},60,50);
+        if(snapped.x!=59 || snapped.y!=45) return 50;
+        snapped=snapMarkEnd({20,20},{44,24},60,50);
+        if(snapped.x!=44 || snapped.y!=20) return 51;
+
+        Frame mosaic(15*4,0x102030);
+        mosaic[16]=0xF0E0D0;
+        pixelate(mosaic.data(),15,4,{1,1,14,3});
+        if(mosaic[0]!=0x102030 || mosaic[16]!=0x192836 || mosaic[27]!=mosaic[16] ||
+           mosaic[28]!=0x102030 || mosaic[29]!=0x102030) return 38;
+        DWORD tinted[]={0x202020,0x404040,0x606060,0x808080};
+        pixelate(tinted,2,2,{0,0,2,2},6,markColors[0]);
+        for(DWORD pixel:tinted) if(pixel!=0x9b444b) return 52;
+        ShortcutChord pair{{'A','B'},2};
+        ShortcutChord four{{VK_LCONTROL,VK_LMENU,VK_LSHIFT,'Q'},4};
+        auto reloaded=unpackShortcut(packShortcut(four));
+        if(reloaded.count!=4 || reloaded.keys[0]!=VK_LCONTROL || reloaded.keys[3]!='Q' ||
+           unpackShortcut(packShortcut({{'A','A'},2})).count || unpackShortcut(MAXDWORD).count ||
+           shortcutLabel({{VK_LMENU,'Q'},2})!=L"Alt + Q" || shortcutLabel({{'Q',VK_LMENU},2})!=L"Q + Alt" ||
+           shortcutLabel(four)!=L"Ctrl + Alt + Shift + Q") return 39;
+        if(shortcutKey(VK_SHIFT,0x36,false)!=VK_RSHIFT || shortcutKey(VK_CONTROL,0x1d,true)!=VK_RCONTROL ||
+           shortcutKey(VK_MENU,0x38,false)!=VK_LMENU || shortcutKey(VK_RETURN,0x1c,true)!=keypadEnter ||
+           shortcutKey(VK_HOME,0x47,false)!=VK_NUMPAD7 || shortcutKey(VK_HOME,0x47,true)!=VK_HOME) return 40;
+        HeldShortcutKeys testHeld;
+        if(!updateHeldKey(testHeld,'A',true) || completesShortcut(pair,testHeld) ||
+           !updateHeldKey(testHeld,'B',true) || !completesShortcut(pair,testHeld) ||
+           updateHeldKey(testHeld,'B',true)) return 41;
+        updateHeldKey(testHeld,'A',false);
+        updateHeldKey(testHeld,'B',false);
+        updateHeldKey(testHeld,'B',true);
+        updateHeldKey(testHeld,'A',true);
+        if(completesShortcut(pair,testHeld)) return 42;
+        updateHeldKey(testHeld,'B',false);
+        updateHeldKey(testHeld,'A',false);
+        updateHeldKey(testHeld,'A',true);
+        updateHeldKey(testHeld,'A',false);
+        updateHeldKey(testHeld,'B',true);
+        if(completesShortcut(pair,testHeld)) return 53;
+        ShortcutChord preset{{VK_MENU,'Q'},2};
+        ShortcutChord overlapping{{VK_LMENU,'Q',VK_LCONTROL,VK_LSHIFT},4};
+        if(!shortcutPrefix(preset,overlapping) || shortcutPrefix(preset,four) ||
+           shortcutPrefix(pair,{{'B','A'},2}) || !usesNativeShortcutKey(pair,'B')) return 43;
+        testHeld.count=0;
+        updateHeldKey(testHeld,VK_RMENU,true);
+        updateHeldKey(testHeld,'Q',true);
+        if(!completesShortcut(preset,testHeld) || completesShortcut(four,testHeld)) return 44;
+        updateHeldKey(testHeld,VK_LCONTROL,true);
+        updateHeldKey(testHeld,VK_LSHIFT,true);
+        if(completesShortcut(four,testHeld) || completesShortcut(preset,testHeld)) return 45;
+        testHeld.count=0;
+        for(int i=0;i<four.count;++i) updateHeldKey(testHeld,four.keys[i],true);
+        if(!completesShortcut(four,testHeld) || completesShortcut(preset,testHeld)) return 46;
         return 0;
     }
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -2208,8 +3477,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,LPWSTR args,int){
     dateFoldersEnabled=setting(L"DateFolders")!=0;
     DWORD grouping=setting(L"DateGrouping");
     if(grouping && grouping<=_countof(dateGroupingLabels)) dateGrouping=DateGrouping(grouping-1);
-    autoCopy=!setting(L"DisableCopy");
-    notifySaved=!setting(L"DisableNotifications");
+    loadCapturePreferences();
     taskbarCreated=RegisterWindowMessage(L"TaskbarCreated");
     Gdiplus::GdiplusStartupInput input;
     ULONG_PTR token;
@@ -2223,6 +3491,15 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,LPWSTR args,int){
     wc.lpszClassName=L"JuanSelect";
     wc.hCursor=LoadCursor(nullptr,IDC_CROSS);
     wc.hbrBackground=nullptr;
+    RegisterClass(&wc);
+    wc.lpfnWndProc=editorProc;
+    wc.lpszClassName=editorClass;
+    wc.hCursor=LoadCursor(nullptr,IDC_CROSS);
+    RegisterClass(&wc);
+    wc.lpfnWndProc=editorShadeProc;
+    wc.lpszClassName=editorShadeClass;
+    wc.hCursor=LoadCursor(nullptr,IDC_ARROW);
+    wc.hbrBackground=(HBRUSH)GetStockObject(BLACK_BRUSH);
     RegisterClass(&wc);
     wc.lpfnWndProc=proc;
     wc.lpszClassName=L"JuanHome";
@@ -2257,6 +3534,29 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,LPWSTR args,int){
     }
     MSG msg;
     while(GetMessage(&msg,nullptr,0,0)>0){
+        if(shortcutRecording>=0 && msg.hwnd==GetDlgItem(home,shortcutControl(shortcutRecording)) &&
+           (msg.message==WM_KEYDOWN || msg.message==WM_SYSKEYDOWN || msg.message==WM_KEYUP || msg.message==WM_SYSKEYUP)){
+            WORD key=shortcutKey(UINT(msg.wParam),UINT(msg.lParam>>16)&0xff,(msg.lParam&0x01000000)!=0);
+            bool down=msg.message==WM_KEYDOWN || msg.message==WM_SYSKEYDOWN;
+            recordShortcutKey(key,down,down && (msg.lParam&0x40000000)!=0);
+            continue;
+        }
+        if(editor && msg.message==WM_KEYDOWN && (msg.hwnd==editor || IsChild(editor,msg.hwnd))){
+            if(msg.wParam=='Z' && (GetKeyState(VK_CONTROL)&0x8000)){
+                SendMessage(editor,undoEditorEdit,0,0);
+                continue;
+            }
+            if(msg.wParam==VK_ESCAPE){
+                SendMessage(editor,editorMenu?dismissEditorMenu:WM_CLOSE,0,0);
+                continue;
+            }
+            if(msg.wParam==VK_RETURN){
+                if(msg.hwnd==editor) SendMessage(editor,WM_COMMAND,commitEdit,0);
+                else SendMessage(msg.hwnd,BM_CLICK,0,0);
+                continue;
+            }
+            if(msg.wParam==VK_TAB && IsDialogMessage(editor,&msg)) continue;
+        }
         if(msg.message==WM_KEYDOWN && msg.wParam==VK_RETURN &&
            (GetWindowLong(msg.hwnd,GWL_STYLE)&BS_TYPEMASK)==BS_OWNERDRAW && GetParent(msg.hwnd)==home){
             SendMessage(msg.hwnd,BM_CLICK,0,0);
@@ -2288,7 +3588,8 @@ void createControls(){
             home,(HMENU)INT_PTR(id),instance,nullptr);
         if(id!=13) ImmAssociateContext(item,nullptr);
         SendMessage(item,WM_SETFONT,(WPARAM)(font?font:labelFont),TRUE);
-        if((flags&BS_TYPEMASK)==BS_OWNERDRAW && !lstrcmp(type,L"BUTTON"))
+        if(((flags&BS_TYPEMASK)==BS_OWNERDRAW && !lstrcmp(type,L"BUTTON")) ||
+           !lstrcmp(type,L"COMBOBOX") || !lstrcmp(type,L"EDIT"))
             SetWindowSubclass(item,buttonProc,1,0);
         if(!lstrcmp(type,L"COMBOBOX")) SetWindowSubclass(item,comboProc,1,0);
         return item;
@@ -2316,7 +3617,7 @@ void createControls(){
     for(auto& fmt:formats) SendMessage(formatBox,CB_ADDSTRING,0,(LPARAM)fmt.title);
     DWORD format=setting(L"Format");
     SendMessage(formatBox,CB_SETCURSEL,format<4?format:0,0);
-    control(L"EDIT",L"",WS_TABSTOP|ES_READONLY|ES_AUTOHSCROLL,39,savePreviewY+1,336,18,savePreviewEdit);
+    control(L"EDIT",L"",WS_TABSTOP|ES_READONLY|ES_AUTOHSCROLL,43,savePreviewY,328,19,savePreviewEdit);
 
     control(L"STATIC",L"",SS_CENTERIMAGE,16,79,142,22,200,uiFont);
     HWND language=control(L"COMBOBOX",L"",combo,16,107,135,105,201,uiFont);
@@ -2330,39 +3631,31 @@ void createControls(){
     control(L"BUTTON",L"",BS_AUTOCHECKBOX|WS_TABSTOP,178,70,196,24,202,uiFont);
     control(L"BUTTON",L"",BS_AUTOCHECKBOX|WS_TABSTOP,178,98,196,24,203,uiFont);
     control(L"BUTTON",L"",BS_AUTOCHECKBOX|WS_TABSTOP,178,126,196,24,206,uiFont);
+    control(L"BUTTON",L"",BS_AUTORADIOBUTTON|WS_GROUP|(clickSelection?0:WS_TABSTOP),
+        178,154,100,24,dragSelectionRadio,uiFont);
+    control(L"BUTTON",L"",BS_AUTORADIOBUTTON|(clickSelection?WS_TABSTOP:0),
+        280,154,94,24,clickSelectionRadio,uiFont);
     CheckDlgButton(home,202,startsAtLogin());
     CheckDlgButton(home,203,autoCopy);
     CheckDlgButton(home,206,notifySaved);
+    CheckRadioButton(home,dragSelectionRadio,clickSelectionRadio,clickSelection?clickSelectionRadio:dragSelectionRadio);
 
-    control(L"STATIC",L"",SS_RIGHT|SS_CENTERIMAGE,240,99,129,21,208);
-    control(L"STATIC",L"",SS_CENTERIMAGE,16,70,354,24,209,boldFont);
-    control(WC_LINK,L"<a id=\"github\">BearCubConstellation</a>  ·  MIT License",WS_TABSTOP,16,101,220,23,210);
-    control(WC_LINK,L"<a id=\"github\">https://github.com/BearCubConstellation/JuanYing</a>",WS_TABSTOP,16,129,354,23,211);
+    control(L"STATIC",L"",WS_GROUP|SS_RIGHT|SS_CENTERIMAGE,240,61,129,21,208);
+    control(WC_LINK,L"<a id=\"github\">BearCubConstellation</a>  ·  MIT License",WS_TABSTOP,16,61,220,21,210);
+    control(WC_LINK,L"<a id=\"github\">https://github.com/BearCubConstellation/JuanYing</a>",WS_TABSTOP,16,83,354,20,211);
     if(darkAppearance) updateLinkColors();
 
+    control(L"BUTTON",L"",BS_AUTOCHECKBOX|WS_TABSTOP,15,61,355,24,shortcutToggle,uiFont);
+    CheckDlgButton(home,shortcutToggle,shortcutsEnabled);
     for(int row=0;row<shortcutCount;++row){
         const auto& shortcut=shortcuts[row];
-        int y=63+row*29,id=shortcutControl(row);
-        control(L"STATIC",L"",SS_CENTERIMAGE,15,y,96,26,shortcut.label);
-        control(L"BUTTON",L"Ctrl",BS_AUTOCHECKBOX|WS_TABSTOP,112,y,49,26,id+1);
-        control(L"BUTTON",L"Alt",BS_AUTOCHECKBOX|WS_TABSTOP,165,y,44,26,id+2);
-        control(L"BUTTON",L"Shift",BS_AUTOCHECKBOX|WS_TABSTOP,217,y,55,26,id+3);
-        HWND keyBox=control(L"COMBOBOX",L"",combo,282,y,88,230,id);
-        SendMessage(keyBox,CB_SETITEMHEIGHT,WPARAM(-1),s(22));
-        SendMessage(keyBox,CB_ADDSTRING,0,(LPARAM)L"关闭");
-        for(int n=1;shortcutKey(n);n++){
-            wchar_t name[16];
-            if(n<=12) swprintf_s(name,L"F%d",n);
-            else swprintf_s(name,L"%c",shortcutKey(n));
-            SendMessage(keyBox,CB_ADDSTRING,0,(LPARAM)name);
-        }
-        DWORD mods=setting(shortcut.modifiers),key=setting(shortcut.key);
-        CheckDlgButton(home,id+1,(mods&MOD_CONTROL)!=0);
-        CheckDlgButton(home,id+2,(mods&MOD_ALT)!=0);
-        CheckDlgButton(home,id+3,(mods&MOD_SHIFT)!=0);
-        SendMessage(keyBox,CB_SETCURSEL,shortcutKey(int(key))?key:0,0);
+        int y=shortcutRowY(row),id=shortcutControl(row);
+        bool edit=row==2 || row==4;
+        control(L"STATIC",L"",SS_CENTERIMAGE,edit?38:15,y,edit?110:133,24,shortcut.label);
+        control(L"BUTTON",L"",WS_TABSTOP|BS_OWNERDRAW,151,y+1,155,21,id);
+        control(L"BUTTON",L"",WS_TABSTOP|BS_OWNERDRAW,312,y+1,58,21,id+1);
     }
-    shortcutStatus=control(L"STATIC",L"",SS_RIGHT|SS_CENTERIMAGE,15,148,355,19,37,uiFont);
+    shortcutStatus=control(L"STATIC",L"",SS_RIGHT|SS_CENTERIMAGE,15,205,355,19,37,uiFont);
     control(L"BUTTON",L"",BS_OWNERDRAW|WS_TABSTOP,233,captureButtonY,70,26,10);
     control(L"BUTTON",L"",BS_OWNERDRAW|WS_TABSTOP,305,captureButtonY,70,26,17);
     translateHome();
